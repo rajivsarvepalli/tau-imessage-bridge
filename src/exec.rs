@@ -119,19 +119,29 @@ pub fn run_unguarded_with_env(
     let err_reader = child.stderr.take().map(spawn_drain);
 
     let mut timed_out = false;
-    let status = match child.try_wait() {
-        Ok(Some(status)) => Some(status),
-        Ok(None) => match child.wait_timeout(Duration::from_secs_f64(timeout.max(0.1))) {
-            Ok(Some(status)) => Some(status),
-            Ok(None) => {
-                timed_out = true;
-                let _ = child.kill();
-                let _ = child.wait();
-                None
-            }
+    // `timeout <= 0` means "wait as long as it takes", which is what a five-hour build needs. The
+    // pipes are already draining on their own threads, so the only thing that can hold here is the
+    // child itself working, and a kill-on-timer would be the bug rather than the safety net.
+    let status = if timeout <= 0.0 {
+        match child.wait() {
+            Ok(status) => Some(status),
             Err(exc) => return Err(Error::Exec(format!("waiting on {first}: {exc}"))),
-        },
-        Err(exc) => return Err(Error::Exec(format!("waiting on {first}: {exc}"))),
+        }
+    } else {
+        match child.try_wait() {
+            Ok(Some(status)) => Some(status),
+            Ok(None) => match child.wait_timeout(Duration::from_secs_f64(timeout.max(0.1))) {
+                Ok(Some(status)) => Some(status),
+                Ok(None) => {
+                    timed_out = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    None
+                }
+                Err(exc) => return Err(Error::Exec(format!("waiting on {first}: {exc}"))),
+            },
+            Err(exc) => return Err(Error::Exec(format!("waiting on {first}: {exc}"))),
+        }
     };
     let stdout = out_reader.map(join_reader).unwrap_or_default();
     let stderr = err_reader.map(join_reader).unwrap_or_default();

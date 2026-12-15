@@ -10,6 +10,8 @@
 //! so the acknowledgement does not wait on the task.
 
 use std::path::Path;
+use std::sync::mpsc::RecvTimeoutError;
+use std::time::Duration;
 
 use regex::Regex;
 
@@ -522,8 +524,12 @@ pub fn agent_argv(
     }
     argv.push("--max-turns".into());
     argv.push((contact.max_turns.unwrap_or(config.agent_max_turns)).to_string());
-    argv.push("--timeout".into());
-    argv.push(config.agent_timeout.to_string());
+    // With no timeout configured, tau's own is not passed either: an argument of `0` would be a
+    // different promise from the one the operator made in the config file.
+    if config.agent_timeout > 0 {
+        argv.push("--timeout".into());
+        argv.push(config.agent_timeout.to_string());
+    }
     if let Some(tools) = &contact.tools {
         argv.push("--tools".into());
         argv.push(tools.join(","));
@@ -537,6 +543,64 @@ pub fn agent_argv(
     (argv, cwd)
 }
 
+/// Emit `turn_running` every `interval` while `work` runs, and stop the instant it finishes —
+/// including when it panics, because a thread that logs "still here" forever is worse than no log.
+///
+/// A turn with no timeout can run for hours, and a log that quiet for hours is indistinguishable from
+/// a bridge that has wedged. This is the difference between "still building" and "restart it".
+pub fn with_heartbeat<T, F>(log_dir: &str, interval: Duration, work: F) -> T
+where
+    F: FnOnce() -> T,
+{
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let directory = log_dir.to_string();
+    let ticker = std::thread::spawn(move || {
+        loop {
+            match rx.recv_timeout(interval) {
+                Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {
+                    crate::logging::log(&directory, "info", "turn_running", Vec::new())
+                }
+            }
+        }
+    });
+    let _guard = HeartbeatGuard {
+        tx,
+        joiner: Some(ticker),
+    };
+    work()
+}
+
+struct HeartbeatGuard {
+    tx: std::sync::mpsc::Sender<()>,
+    joiner: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for HeartbeatGuard {
+    fn drop(&mut self) {
+        // Dropping the sender is the stop signal; then wait for the thread so nothing logs a beat
+        // for a turn that has already been answered.
+        drop(std::mem::replace(
+            &mut self.tx,
+            std::sync::mpsc::channel().0,
+        ));
+        if let Some(joiner) = self.joiner.take() {
+            let _ = joiner.join();
+        }
+    }
+}
+
+/// How often a long turn says it is still alive: on the heartbeat, never more than every fifteen
+/// minutes, and never so often that a fast turn fills the log with nothing.
+fn heartbeat_interval(config: &Config) -> Duration {
+    let minutes = if config.heartbeat_minutes > 0.0 {
+        config.heartbeat_minutes
+    } else {
+        15.0
+    };
+    Duration::from_secs_f64((minutes * 60.0).clamp(30.0, 900.0))
+}
+
 /// Ask the harness one turn. Failures come back as an [`AgentResult`], never as an error: the
 /// daemon's job is to tell the correspondent something went wrong, not to propagate the failure.
 pub fn run_agent(
@@ -548,8 +612,18 @@ pub fn run_agent(
     harness: &dyn Harness,
 ) -> AgentResult {
     let (argv, cwd) = agent_argv(config, contact, prompt, continue_session);
-    let budget = timeout.unwrap_or((config.agent_timeout + 45) as f64);
-    match harness.run(&argv, budget, Some(&cwd)) {
+    let budget = timeout.unwrap_or(if config.agent_timeout == 0 {
+        0.0
+    } else {
+        (config.agent_timeout + 45) as f64
+    });
+    // The heartbeat runs whatever the timeout, because a turn that takes half an hour is worth
+    // seeing even when it is allowed to take four.
+    let interval = heartbeat_interval(config);
+    let outcome = with_heartbeat(&config.log_dir, interval, || {
+        harness.run(&argv, budget, Some(&cwd))
+    });
+    match outcome {
         Ok(result) => AgentResult {
             text: result.stdout.trim().to_string(),
             returncode: if result.timed_out { 124 } else { result.code },

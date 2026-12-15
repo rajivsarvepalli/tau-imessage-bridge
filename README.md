@@ -140,7 +140,7 @@ Sections, with defaults:
 | `ack.mark_read`, `ack.immediate` | `true`, `true` | open the thread so Messages sends the receipt; react on first sight |
 | `agent.binary` | `tau` | name on `PATH` or an absolute path |
 | `agent.model`, `agent.thinking` | unset | passed straight through as `--model` / `--thinking` |
-| `agent.max_turns`, `agent.timeout_seconds` | `24`, `420` | per contact you may override with `max_turns` |
+| `agent.max_turns`, `agent.timeout_seconds` | `24`, `86400` | `agent.timeout_seconds: 0` never times out; per contact you may override `max_turns` |
 | `agent.work_root` | `$TMPDIR/iMessageBridge/work` | one directory per thread, hence one session per thread; the OS reclaims it |
 | `agent.rules_file` | `rules/operator.example.md` | appended as the system prompt and seeded as `AGENTS.md` |
 | `agent.without_extensions`, `agent.extra_args` | `[]` | anything else to refuse or to pass on |
@@ -162,6 +162,21 @@ installing and macOS treats the bridge as a new program: every grant has to be g
 
 If the harness needs credentials that launchd will not have, put them in `.env` beside `config.json`
 (it is gitignored, and `login`-style setups usually make it unnecessary).
+
+## A turn can take as long as it needs
+
+The default `agent.timeout_seconds` is 86,400 — a day — and `0` means no deadline at all. A bridge that
+kills the harness after seven minutes does not make the task take seven minutes: it loses the work,
+pays for the retry, and texts back an apology for something that was going fine.
+
+While a turn is running the daemon logs `turn_running` on the `heartbeat_minutes` interval (clamped to
+30 seconds–15 minutes) and stops the moment the answer arrives, so a quiet log for an hour means the
+bridge is idle and a log repeating `turn_running` means it is building. Set a ceiling back to a real
+number if you want one; the failure path is unchanged and still texts the correspondent something went
+wrong.
+
+Tau's own `--timeout` is passed only when a deadline is configured, so the bridge never makes a promise
+in the harness's argv that the config file did not make.
 
 ## Where things live
 

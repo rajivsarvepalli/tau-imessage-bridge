@@ -557,7 +557,7 @@ impl Config {
             agent_model: agent.opt_str("model"),
             agent_thinking: agent.opt_str("thinking"),
             agent_max_turns: agent.i64_or("max_turns", 24),
-            agent_timeout: agent.i64_or("timeout_seconds", 420),
+            agent_timeout: agent.i64_or("timeout_seconds", 86_400),
             work_root: expand(
                 &agent.str_or("work_root", &paths::default_work_root().to_string_lossy()),
             ),
@@ -655,8 +655,8 @@ impl Config {
             &format!("reply.links must be one of {}", LINK_POLICIES.join(", ")),
         )?;
         require(
-            self.agent_timeout >= 15,
-            "agent.timeout_seconds must be at least 15",
+            self.agent_timeout == 0 || self.agent_timeout >= 15,
+            "agent.timeout_seconds must be 0 (never time out) or at least 15",
         )?;
         if matches!(self.ack_method.as_str(), "tapback" | "model") {
             require(

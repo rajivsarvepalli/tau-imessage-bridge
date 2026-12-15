@@ -93,3 +93,52 @@ fn an_empty_argv_is_not_a_panic() {
     let error = exec::run_unguarded(&[], 1.0, None).expect_err("nothing to run");
     assert!(!error.to_string().is_empty());
 }
+
+#[test]
+fn no_timeout_waits_for_a_slow_child_instead_of_killing_it() {
+    // The point of `timeout_seconds: 0`: the command the timeout test kills at 0.3s is waited
+    // out here instead.
+    let stalled = exec::run_unguarded(
+        &[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "sleep 1.2; echo done".to_string(),
+        ],
+        0.0,
+        None,
+    )
+    .expect("waiting forever is a result, not an error");
+    assert!(!stalled.timed_out, "nothing was killed");
+    assert_eq!(stalled.code, 0);
+    assert!(stalled.stdout.contains("done"), "{}", stalled.stdout);
+}
+
+#[test]
+fn no_timeout_still_drains_the_output_of_a_chatty_child() {
+    // Both pipes are read on their own threads. If the unbounded wait forgot that, a child printing
+    // more than the 64 KiB pipe buffer would deadlock instead of finishing.
+    let noisy = exec::run_unguarded(
+        &[
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "yes abcdefghijklmnop | head -n 8000".to_string(),
+        ],
+        0.0,
+        None,
+    )
+    .expect("the child finished");
+    assert_eq!(noisy.code, 0);
+    assert!(
+        noisy.stdout.len() > 100_000,
+        "all of it came back: {} bytes",
+        noisy.stdout.len()
+    );
+}
+
+#[test]
+fn a_negative_timeout_is_the_same_promise_as_zero() {
+    let result = exec::run_unguarded(&["/bin/echo".to_string(), "ok".to_string()], -1.0, None)
+        .expect("negative is not an error");
+    assert_eq!(result.code, 0);
+    assert!(!result.timed_out);
+}

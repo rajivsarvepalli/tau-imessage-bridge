@@ -302,3 +302,22 @@ fn only_the_working_directory_moves_out_of_the_supported_location() {
         );
     }
 }
+
+#[test]
+fn a_turn_may_run_without_any_deadline() {
+    let f = fixture(json!({"agent": {"timeout_seconds": 0}}));
+    assert_eq!(f.config.agent_timeout, 0, "0 means never time out");
+
+    let negative = support::TempDir::new("negative-timeout");
+    let path = negative.join("config.json");
+    let mut payload = support::payload(&negative, "/tmp/chat.db");
+    support::merge(&mut payload, json!({"agent": {"timeout_seconds": -5}}));
+    std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+    let error = Config::load(Some(&path.to_string_lossy())).expect_err("negative is not 0");
+    assert!(
+        error
+            .to_string()
+            .contains("0 (never time out) or at least 15"),
+        "{error}"
+    );
+}
