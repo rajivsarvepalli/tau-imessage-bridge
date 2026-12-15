@@ -250,6 +250,9 @@ pub struct FakeHarness {
     pub code: Arc<Mutex<i32>>,
     pub stderr: Arc<Mutex<String>>,
     pub timed_out: Arc<Mutex<bool>>,
+    /// The deadline each call was handed, in seconds. `0` is the promise that a turn may run as long
+    /// as it likes, so a test can assert on it instead of trusting the config.
+    pub timeouts: Arc<Mutex<Vec<f64>>>,
 }
 
 impl FakeHarness {
@@ -271,6 +274,10 @@ impl FakeHarness {
             stderr: Arc::new(Mutex::new(stderr.to_string())),
             ..Default::default()
         }
+    }
+
+    pub fn timeouts(&self) -> Vec<f64> {
+        self.timeouts.lock().unwrap().clone()
     }
 
     pub fn argvs(&self) -> Vec<Vec<String>> {
@@ -345,9 +352,10 @@ impl Harness for FakeHarness {
     fn run(
         &self,
         argv: &[String],
-        _timeout: f64,
+        timeout: f64,
         _cwd: Option<&str>,
     ) -> Result<Exec, imessage_bridge::Error> {
+        self.timeouts.lock().unwrap().push(timeout);
         let picker = argv.iter().any(|a| a == "--no-session");
         // Counted before recording, so `panic_on_turn(1)` means "the first turn call".
         let turn_number = self.turn_prompts().len() + 1;

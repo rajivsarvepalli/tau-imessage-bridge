@@ -10,6 +10,8 @@ use imessage_bridge::config::Config;
 use imessage_bridge::db::Msg;
 use imessage_bridge::exec;
 use serde_json::json;
+use std::path::Path;
+use std::time::Duration;
 use support::{FRIEND, FRIEND_CHAT, FakeHarness, Fixture, fixture};
 
 fn msg(text: &str, rowid: i64) -> Msg {
@@ -557,4 +559,135 @@ fn a_harness_double_records_the_call() {
     agent::run_agent(&f.config, contact, "prompt", true, None, &harness);
     assert_eq!(harness.call_count(), 1);
     assert_eq!(harness.last_prompt(), "prompt");
+}
+
+// -- long-running turns ---------------------------------------------------
+
+#[test]
+fn the_shipped_default_leaves_hours_for_a_real_task() {
+    // The shared fixture pins `agent.timeout_seconds` to 30 so its other tests stay quick, so the
+    // default is read where it is published: the file a fresh clone copies.
+    let published =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.json"))
+            .expect("config.example.json");
+    let parsed: serde_json::Value = serde_json::from_str(&published).expect("valid json");
+    assert_eq!(
+        parsed["agent"]["timeout_seconds"].as_i64(),
+        Some(86_400),
+        "a day, not seven minutes"
+    );
+    assert_eq!(
+        parsed["ack"]["pick_timeout_seconds"].as_i64(),
+        Some(30),
+        "the acknowledgement still answers quickly"
+    );
+}
+
+#[test]
+fn no_timeout_means_the_argument_is_not_passed_at_all() {
+    let f = fixture(json!({"agent": {"timeout_seconds": 0}}));
+    let (argv, _) = agent::agent_argv(
+        &f.config,
+        f.config.contact_for(FRIEND, "").expect("allowlisted"),
+        "hello",
+        true,
+    );
+    assert!(
+        !argv.iter().any(|arg| arg == "--timeout"),
+        "an argument of 0 promises something else: {argv:?}"
+    );
+    assert_eq!(
+        agent::run_agent(
+            &f.config,
+            f.config.contact_for(FRIEND, "").expect("allowlisted"),
+            "hello",
+            true,
+            None,
+            &FakeHarness::new("done")
+        )
+        .returncode,
+        0,
+        "and a turn is still run"
+    );
+}
+
+#[test]
+fn an_unbounded_turn_is_handed_no_deadline() {
+    let f = fixture(json!({"agent": {"timeout_seconds": 0}}));
+    let fake = FakeHarness::new("done");
+    let _ = agent::run_agent(
+        &f.config,
+        f.config.contact_for(FRIEND, "").expect("allowlisted"),
+        "hello",
+        true,
+        None,
+        &fake,
+    );
+    assert_eq!(fake.timeouts(), vec![0.0], "0 travels through as 0");
+}
+
+#[test]
+fn a_bounded_turn_keeps_its_grace_period() {
+    let f = fixture(json!({"agent": {"timeout_seconds": 60}}));
+    let fake = FakeHarness::new("done");
+    let _ = agent::run_agent(
+        &f.config,
+        f.config.contact_for(FRIEND, "").expect("allowlisted"),
+        "hello",
+        true,
+        None,
+        &fake,
+    );
+    assert_eq!(fake.timeouts(), vec![105.0]);
+}
+
+#[test]
+fn a_long_turn_says_it_is_still_running() {
+    let dir = support::TempDir::new("heartbeat");
+    let logs = dir.join("logs");
+    let value = agent::with_heartbeat(&logs.to_string_lossy(), Duration::from_millis(10), || {
+        std::thread::sleep(Duration::from_millis(65));
+        7
+    });
+    assert_eq!(value, 7, "the work's answer comes back through the guard");
+    let logged = std::fs::read_dir(&logs)
+        .expect("a log directory")
+        .filter_map(Result::ok)
+        .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+        .collect::<String>();
+    assert!(
+        logged.contains("\"turn_running\""),
+        "a turn that outlived the interval said so: {logged}"
+    );
+    let beats = logged.matches("turn_running").count();
+    assert!(
+        (2..=8).contains(&beats),
+        "a beat every 10ms for 65ms: {beats}"
+    );
+}
+
+#[test]
+fn the_heartbeat_stops_when_the_turn_does() {
+    let dir = support::TempDir::new("heartbeat-off");
+    let logs = dir.join("logs");
+    agent::with_heartbeat(&logs.to_string_lossy(), Duration::from_millis(5), || 1);
+    let before = heartbeat_count(&logs);
+    std::thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        heartbeat_count(&logs),
+        before,
+        "no beats are logged after the turn has been answered"
+    );
+}
+
+fn heartbeat_count(dir: &Path) -> usize {
+    std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+                .map(|body| body.matches("turn_running").count())
+                .sum()
+        })
+        .unwrap_or(0)
 }
