@@ -64,9 +64,16 @@ done
 # The LaunchAgent holds the pid lock; a crash can leave it behind.
 rm -f "$SUPPORT/state/bridge.pid" 2>/dev/null || true
 
+# Thread working directories default to the scratch root, not to $SUPPORT. They are listed rather than
+# deleted: `--data` means "forget what the bridge remembered", not "throw away a build in progress".
+WORK="${TMPDIR:-/tmp}/iMessageBridge/work"
+
 if (( DATA )); then
   print "\n\033[1mdeleting what the bridge remembered\033[0m"
-  print "  logs, state, per-thread working directories, and the agent sessions inside them"
+  print "  logs, state, and the agent sessions the bridge kept under $SUPPORT"
+  if [[ -d "$WORK" ]]; then
+    print "  working directories live in $WORK — left alone; the OS reclaims them"
+  fi
   if [[ -d "$SUPPORT" ]]; then
     du -sh "$SUPPORT" 2>/dev/null || true
     rm -rf "$SUPPORT"
@@ -76,7 +83,8 @@ if (( DATA )); then
   fi
 else
   print "\nkept (nothing here sends or receives anything):"
-  print "  $SUPPORT   logs, state, and each thread's working directory with its sessions"
+  print "  $SUPPORT   logs and state (watermarks, pause)"
+  print "  $WORK   each thread's working directory; the OS cleans this, which is why it lives here"
   print "  delete them later with: scripts/uninstall.sh --data"
 fi
 

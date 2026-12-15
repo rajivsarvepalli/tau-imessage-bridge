@@ -42,7 +42,7 @@
     "thinking": null,
     "max_turns": 32,
     "timeout_seconds": 420,
-    "work_root": "~/Library/Application Support/iMessageBridge/work",
+    "work_root": "$TMPDIR/iMessageBridge/work",
     "rules_file": "rules/operator.example.md",
     "without_extensions": ["ask-user-question", "structured-output"],
     "extra_args": []

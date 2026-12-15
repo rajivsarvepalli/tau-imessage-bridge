@@ -128,7 +128,7 @@ Sections, with defaults:
 | `agent.binary` | `tau` | name on `PATH` or an absolute path |
 | `agent.model`, `agent.thinking` | unset | passed straight through as `--model` / `--thinking` |
 | `agent.max_turns`, `agent.timeout_seconds` | `24`, `420` | per contact you may override with `max_turns` |
-| `agent.work_root` | under Application Support | one directory per thread, hence one session per thread |
+| `agent.work_root` | `$TMPDIR/iMessageBridge/work` | one directory per thread, hence one session per thread; the OS reclaims it |
 | `agent.rules_file` | `rules/operator.example.md` | appended as the system prompt and seeded as `AGENTS.md` |
 | `agent.without_extensions`, `agent.extra_args` | `[]` | anything else to refuse or to pass on |
 | `reply.max_chars` | `1200` | cut at the last sentence boundary past 55% |
@@ -148,6 +148,18 @@ installing and macOS treats the bridge as a new program: every grant has to be g
 
 If the harness needs credentials that launchd will not have, put them in `.env` beside `config.json`
 (it is gitignored, and `login`-style setups usually make it unnecessary).
+
+## Where things live
+
+Logs and state — the watermarks that decide what counts as new, the pause flag — stay under
+`~/Library/Application Support/iMessageBridge` forever, because losing one would re-send an old
+message. Everything else does not deserve to be kept: each thread's working directory, where the
+harness writes the files it produces, defaults to `$TMPDIR/iMessageBridge/work` (or `/tmp` when
+`TMPDIR` is unset). macOS treats that per-user directory as scratch and reclaims it; `/tmp` is wiped on
+reboot. A build tree or a downloaded PDF is exactly the kind of thing that should not sit in a support
+directory for a year.
+
+Override `agent.work_root` with any path — `~`, `$VAR` and `${VAR}` expand — if you want the files kept.
 
 ## How the harness is called
 

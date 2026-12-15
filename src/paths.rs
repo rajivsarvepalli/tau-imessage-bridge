@@ -11,6 +11,25 @@ pub fn home() -> PathBuf {
     }
 }
 
+/// The scratch root the OS reclaims: `$TMPDIR`, falling back to `/tmp`.
+///
+/// On macOS `$TMPDIR` is per-user (`/var/folders/…/T/`), which is what `darwin` cleans on a reboot
+/// and after a few weeks of disuse, and it is not world-writable the way `/tmp` is — the working
+/// directory holds transcripts of somebody's messages and the files a task wrote about them.
+pub fn scratch_root() -> PathBuf {
+    match std::env::var("TMPDIR") {
+        Ok(value) if !value.is_empty() => PathBuf::from(value),
+        _ => PathBuf::from("/tmp"),
+    }
+}
+
+/// Where a thread's working directory lives by default: under the scratch root, so the harness's
+/// sessions, downloads and half-finished reports disappear the way the OS already cleans temporary
+/// files, instead of accumulating in Application Support forever.
+pub fn default_work_root() -> PathBuf {
+    scratch_root().join("iMessageBridge").join("work")
+}
+
 /// Substitute `$VAR` and `${VAR}`, then a leading `~`.
 fn expand_vars(text: &str) -> String {
     let mut out = String::with_capacity(text.len());

@@ -528,7 +528,9 @@ impl Config {
             agent_thinking: agent.opt_str("thinking"),
             agent_max_turns: agent.i64_or("max_turns", 24),
             agent_timeout: agent.i64_or("timeout_seconds", 420),
-            work_root: expand(&agent.str_or("work_root", &format!("{support}/work"))),
+            work_root: expand(
+                &agent.str_or("work_root", &paths::default_work_root().to_string_lossy()),
+            ),
             without_extensions: agent
                 .list("without_extensions")
                 .into_iter()
