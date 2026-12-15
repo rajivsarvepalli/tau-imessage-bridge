@@ -96,7 +96,8 @@ contains them, and `~` and `$VARS` are expanded.
   "quiet_seconds": 4,
   "max_messages_per_turn": 10,
   "start_mode": "new_only",
-  "history_lookback_messages": 8,
+  "history_user_messages": 5,
+  "history_lookback_messages": 40,
   "contacts": [
     { "name": "Me", "handles": ["+15551234567"], "tier": "operator" },
     { "name": "Dana", "handles": ["+15559876543"], "tier": "trusted", "tools": ["read", "search"] },

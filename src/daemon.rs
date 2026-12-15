@@ -1405,6 +1405,7 @@ impl Bridge {
             .unwrap_or(0)
             > 1
             || self.config.history_lookback <= 0
+            || self.config.history_user_messages == 0
         {
             return Vec::new();
         }
@@ -1418,7 +1419,10 @@ impl Bridge {
             Some(store) => store,
             None => return Vec::new(),
         };
-        let keep = store
+        // Read a bounded slice, then window it by how many of *their* messages it contains. Rows are
+        // newest-first and stay that way: the prompt block itself reads oldest-first, but the window
+        // has to be taken from the recent end.
+        let rows = store
             .history(
                 &entry.chat_guid,
                 floor,
@@ -1427,9 +1431,11 @@ impl Bridge {
             .into_iter()
             .filter(|msg| !msg.text.is_empty() || !msg.attachments.is_empty())
             .collect();
-        let mut keep: Vec<Msg> = keep;
-        keep.truncate(self.config.history_lookback as usize);
-        keep
+        agent::history_window(
+            rows,
+            self.config.history_user_messages as usize,
+            self.config.history_lookback as usize,
+        )
     }
 
     fn attachments_for(&self, turn: &Turn, contact: &Contact) -> Vec<(String, Option<String>)> {

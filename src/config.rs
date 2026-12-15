@@ -214,7 +214,17 @@ pub struct Config {
     pub quiet_seconds: f64,
     pub max_messages_per_turn: i64,
     pub start_mode: String,
+    /// Hard ceiling on rows read out of `chat.db` for one turn. It is a ceiling, not the window:
+    /// [`Self::history_user_messages`] decides what actually reaches the model.
     pub history_lookback: i64,
+    /// How many of *their* messages the model sees, most recent first, along with everything the
+    /// bridge said in between. `0` turns the history block off.
+    ///
+    /// The old behaviour — the last eight rows, whatever they were — meant a thread that is mostly
+    /// the bridge talking could reach five or six of its own past answers and none of the context
+    /// that prompted them. Counting the other side instead bounds the token cost by conversation,
+    /// not by row, and keeps the exchange intact.
+    pub history_user_messages: i64,
     pub operator_chat: String,
     pub notify_unlisted: bool,
 
@@ -501,7 +511,8 @@ impl Config {
             quiet_seconds: raw.f64_or("quiet_seconds", 4.0),
             max_messages_per_turn: raw.i64_or("max_messages_per_turn", 10),
             start_mode: raw.str_or("start_mode", "new_only"),
-            history_lookback: raw.i64_or("history_lookback_messages", 8),
+            history_lookback: raw.i64_or("history_lookback_messages", 40),
+            history_user_messages: raw.i64_or("history_user_messages", 5),
             operator_chat: raw.str_or("operator_chat", ""),
             notify_unlisted: raw.bool_or("notify_unlisted", true),
 
@@ -590,6 +601,14 @@ impl Config {
         require(
             self.quiet_seconds >= 0.0,
             "quiet_seconds cannot be negative",
+        )?;
+        require(
+            self.history_user_messages >= 0,
+            "history_user_messages cannot be negative",
+        )?;
+        require(
+            self.history_lookback >= 0,
+            "history_lookback_messages cannot be negative",
         )?;
         require(
             self.max_messages_per_turn >= 1,
