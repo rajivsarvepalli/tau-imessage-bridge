@@ -250,6 +250,10 @@ pub struct FakeHarness {
     pub code: Arc<Mutex<i32>>,
     pub stderr: Arc<Mutex<String>>,
     pub timed_out: Arc<Mutex<bool>>,
+    /// How long a turn call pretends to work. A test that asserts on something happening *during*
+    /// the turn needs the turn to last longer than the instant a canned reply takes to hand back —
+    /// otherwise it is a race dressed up as an assertion.
+    pub delay_ms: Arc<Mutex<u64>>,
 }
 
 impl FakeHarness {
@@ -263,6 +267,11 @@ impl FakeHarness {
             picker_reply: Arc::new(Mutex::new(reply.to_string())),
             ..Default::default()
         }
+    }
+
+    /// Make every turn call take at least `ms`, so a ticker or a timeout has something to run in.
+    pub fn set_delay(&self, ms: u64) {
+        *self.delay_ms.lock().unwrap() = ms;
     }
 
     pub fn failing(code: i32, stderr: &str) -> FakeHarness {
@@ -362,6 +371,12 @@ impl Harness for FakeHarness {
                 .is_some()
         {
             panic!("boom: the harness double was told to fail this turn");
+        }
+        if !picker {
+            let delay = *self.delay_ms.lock().unwrap();
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
+            }
         }
         let stdout = if picker {
             self.picker_reply.lock().unwrap().clone()
