@@ -297,7 +297,7 @@ fn markdown_is_flattened() {
     );
     assert_eq!(
         agent::clean_reply("see [the doc](https://example.com/a)", &f.config),
-        "see the doc (https://example.com/a)"
+        "see https://example.com/a"
     );
     assert_eq!(agent::clean_reply("> quoted", &f.config), "quoted");
     assert_eq!(
@@ -834,4 +834,118 @@ fn the_prompt_ends_with_the_brevity_contract() {
         tail.trim_end().ends_with("answer NO_REPLY."),
         "the out is stated last of all: {tail}"
     );
+}
+
+// -- links ----------------------------------------------------------------
+
+fn links_fixture(policy: &str) -> Fixture {
+    fixture(json!({"reply": {"links": policy}}))
+}
+
+#[test]
+fn every_link_policy_renders_the_way_it_says() {
+    let text = "the invoice is [here](https://example.com/i.pdf)";
+    assert_eq!(
+        agent::clean_reply(text, &links_fixture("url_only").config),
+        "the invoice is https://example.com/i.pdf"
+    );
+    assert_eq!(
+        agent::clean_reply(text, &links_fixture("text_and_url").config),
+        "the invoice is here (https://example.com/i.pdf)"
+    );
+    assert_eq!(
+        agent::clean_reply(text, &links_fixture("text_only").config),
+        "the invoice is here"
+    );
+    assert_eq!(
+        agent::clean_reply(text, &links_fixture("keep").config),
+        "the invoice is [here](https://example.com/i.pdf)"
+    );
+}
+
+#[test]
+fn links_survive_markdown_being_kept() {
+    // `strip_markdown: false` keeps `**` and headers, but a markdown link is still not something a
+    // phone renders.
+    let f = fixture(json!({"reply": {"strip_markdown": false, "links": "url_only"}}));
+    assert_eq!(
+        agent::clean_reply("[report](https://example.com/r)", &f.config),
+        "https://example.com/r"
+    );
+}
+
+#[test]
+fn a_bare_url_is_left_exactly_as_written() {
+    let f = fixture(json!({}));
+    let text = "https://example.com/a?x=1&y=2";
+    assert_eq!(agent::clean_reply(text, &f.config), text);
+}
+
+#[test]
+fn a_truncated_answer_keeps_its_link_whole() {
+    let f = fixture(json!({"reply": {"links": "url_only"}}));
+    let prose = (0..400)
+        .map(|index| format!("sentence {index}."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let answer =
+        format!("{prose}\n\nhttps://example.com/a/rather-long-path-that-must-not-be-chopped.pdf");
+    let cut = agent::clean_reply(&answer, &f.config);
+    assert!(
+        cut.ends_with(".pdf"),
+        "the link arrived chopped: …{}",
+        &cut[cut.len().saturating_sub(80)..]
+    );
+    assert!(cut.contains("https://example.com/a/rather-long-path-that-must-not-be-chopped.pdf"));
+    assert!(cut.chars().count() <= f.config.reply_max_chars + 2);
+}
+
+#[test]
+fn two_trailing_links_are_kept_and_a_third_is_cut_with_the_prose() {
+    let f = fixture(json!({}));
+    let prose = (0..400)
+        .map(|index| format!("word {index}."))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let answer = format!(
+        "{prose}\nhttps://example.com/one\nhttps://example.com/two\nhttps://example.com/three"
+    );
+    let cut = agent::clean_reply(&answer, &f.config);
+    // The last two lines are the links; anything above them is prose and is cut like prose.
+    assert!(
+        cut.ends_with("https://example.com/three"),
+        "{}",
+        &cut[cut.len().saturating_sub(60)..]
+    );
+    assert!(cut.contains("https://example.com/two"), "{cut}");
+    assert!(
+        !cut.contains("https://example.com/one"),
+        "only two link lines are reserved"
+    );
+    assert!(cut.chars().count() <= f.config.reply_max_chars + 2);
+}
+
+#[test]
+fn an_unknown_link_policy_is_a_config_error() {
+    let dir = support::TempDir::new("bad-links");
+    let path = dir.join("config.json");
+    let mut payload = support::payload(&dir, "/tmp/chat.db");
+    support::merge(
+        &mut payload,
+        json!({"reply": {"links": "strip_everything"}}),
+    );
+    std::fs::write(&path, serde_json::to_string(&json!(payload)).unwrap()).unwrap();
+    let error = Config::load(Some(&path.to_string_lossy())).expect_err("not a policy");
+    assert!(error.to_string().contains("reply.links"), "{error}");
+}
+
+#[test]
+fn a_link_inside_a_sentence_is_not_mistaken_for_a_trailing_link() {
+    let f = fixture(json!({"reply": {"max_chars": 60}}));
+    let cut = agent::clean_reply(
+        "read https://example.com/x and then tell me whether the totals look right to you please",
+        &f.config,
+    );
+    // Mid-sentence URLs are prose; the sentence-boundary cut still applies to them.
+    assert!(cut.chars().count() <= 62, "{cut}");
 }

@@ -16,6 +16,10 @@ pub const TIERS: [&str; 3] = ["operator", "trusted", "limited"];
 pub const ACK_METHODS: [&str; 4] = ["tapback", "text", "model", "none"];
 pub const START_MODES: [&str; 2] = ["new_only", "catch_up"];
 
+/// What to do with a markdown link. `url_only` is the default because a bare URL is what iMessage
+/// turns into a rich preview, and because it keeps the sentence short: the link is the label.
+pub const LINK_POLICIES: [&str; 4] = ["url_only", "text_and_url", "text_only", "keep"];
+
 /// The six tapbacks Messages offers. The row menu's Tapback submenu holds Heart, Thumbs up,
 /// Thumbs down, Ha ha!, Exclamation mark and Question mark. An arbitrary emoji needs "Add Emoji
 /// as Tapback", which opens a character panel that stops Messages answering Accessibility at
@@ -256,6 +260,8 @@ pub struct Config {
     pub reply_max_chars: usize,
     pub strip_markdown: bool,
     pub no_reply_token: String,
+    /// One of [`LINK_POLICIES`].
+    pub links: String,
     pub split_token: String,
     /// How many bubbles one answer may become. Anything past the last one is joined into it rather
     /// than dropped: fewer texts, no lost information.
@@ -570,6 +576,7 @@ impl Config {
             reply_max_chars: reply.i64_or("max_chars", 1200).max(0) as usize,
             strip_markdown: reply.bool_or("strip_markdown", true),
             no_reply_token: reply.str_or("no_reply_token", "NO_REPLY"),
+            links: reply.str_or("links", "url_only"),
             split_token: reply.str_or("split_token", ""),
             max_bubbles: reply.i64_or("max_bubbles", 2).clamp(1, 10) as usize,
             soft_max_chars: reply.i64_or("soft_max_chars", 220).max(0) as usize,
@@ -642,6 +649,10 @@ impl Config {
         require(
             self.reply_max_chars >= 40,
             "reply.max_chars must be at least 40",
+        )?;
+        require(
+            LINK_POLICIES.contains(&self.links.as_str()),
+            &format!("reply.links must be one of {}", LINK_POLICIES.join(", ")),
         )?;
         require(
             self.agent_timeout >= 15,

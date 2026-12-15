@@ -112,6 +112,17 @@ Handles match loosely on purpose: `+1 (555) 123-4567`, `15551234567` and `+15551
 person, compared on the last ten digits. Email addresses match exactly, case-insensitively. Run
 `bridge chats` to list the 1:1 threads Messages actually has.
 
+### Links
+
+A link in a text is worth having when it is the answer: the invoice, the run, the doc. iMessage
+renders a bare URL into a preview card, and a preview says more than a sentence would, so the default
+`reply.links` policy turns `[the invoice](https://example.com/i.pdf)` into just the URL — the sentence
+does not have to name the link a second time, and these bubbles are meant to be short.
+
+`text_and_url` keeps the old `the invoice (https://…)` form, `text_only` drops the URL and keeps the
+words, and `keep` leaves the markdown alone. Truncation never cuts a link in half: the last two lines
+of a long answer are held back, the prose is cut around them, and the links are re-joined whole.
+
 `tier` is the capability ceiling, and the only thing the model is told about who it is talking to:
 `operator` is you, `trusted` is somebody who may ask for work, `limited` gets answers and nothing
 that touches the machine. A contact with `enabled: false` is ignored, and an unknown sender is
@@ -135,6 +146,7 @@ Sections, with defaults:
 | `agent.without_extensions`, `agent.extra_args` | `[]` | anything else to refuse or to pass on |
 | `reply.max_chars` | `1200` | cut at the last sentence boundary past 55% |
 | `reply.strip_markdown` | `true` | no fences, headers, tables or `**` in a text message |
+| `reply.links` | `url_only` | `url_only`, `text_and_url`, `text_only`, `keep` — what `[invoice](https://…)` becomes |
 | `reply.no_reply_token` | `NO_REPLY` | the answer that means "send nothing" |
 | `reply.split_token` | `""` | e.g. `"\n---\n"` to allow several bubbles |
 | `reply.typing_indicator`, `reply.typing_interval_seconds` | `false`, `2.5` | Messages' own three-dot bubble; pulses the composer, so it takes focus for a moment |

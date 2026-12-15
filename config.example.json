@@ -55,6 +55,7 @@
     "max_chars": 3000,
     "strip_markdown": true,
     "no_reply_token": "NO_REPLY",
+    "links": "url_only",
     "split_token": "\n---\n",
     "max_bubbles": 2,
     "soft_max_chars": 220,
