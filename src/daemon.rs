@@ -155,6 +155,8 @@ pub struct Pending {
     pub last_seen: f64,
     pub reaction: String,
     pub reaction_reason: String,
+    /// The "doing this now" line already delivered for this burst, if the first response gave one.
+    pub plan: String,
     pub read_marked: bool,
     pub thread_opened: bool,
     /// Non-zero while a pause holds this burst: the messages are kept, not dropped, and are
@@ -173,6 +175,7 @@ impl Pending {
             last_seen: at,
             reaction: String::new(),
             reaction_reason: String::new(),
+            plan: String::new(),
             read_marked: false,
             thread_opened: false,
             held_until: 0.0,
@@ -775,6 +778,7 @@ impl Bridge {
             history,
             reaction: entry.reaction.clone(),
             reaction_reason: entry.reaction_reason.clone(),
+            plan: entry.plan.clone(),
         };
         let turn_number = self.state.bump(&entry.chat_guid, "turns");
         turn.attachments = self.attachments_for(&turn, &entry.contact);
@@ -1074,27 +1078,31 @@ impl Bridge {
         );
     }
 
-    /// Which tapback, and why. The model decides when asked; the regex read is the fallback.
+    /// Which tapback, why, and the plan line to send with it. The model decides when asked; the
+    /// regex read is the fallback.
     ///
     /// Asked before the task rather than after it: a reaction that lands at the same moment as the
-    /// reply acknowledges nothing. That is why this is its own one-word harness call and not part
-    /// of the turn that does the work.
-    pub fn choose_reaction(&self, entry: &Pending, text: &str) -> (String, String) {
+    /// reply acknowledges nothing, and a "looking into it" that arrives after the work is
+    /// worthless. That is why this is one short call and not part of the turn that does the work.
+    pub fn choose_reaction(&self, entry: &Pending, text: &str) -> (String, String, Option<String>) {
         let attachments: Vec<String> = entry
             .messages
             .iter()
             .flat_map(|msg| msg.attachments.iter().cloned())
             .collect();
         if self.config.ack_method == "model" && !self.options.dry_run {
-            let (chosen, why) = agent::pick_reaction(&self.config, text, &*self.harness);
-            if let Some(chosen) = chosen {
-                return (chosen, why);
+            let response = agent::first_response(&self.config, text, &*self.harness);
+            if let Some(chosen) = response.tapback {
+                return (chosen, response.reason, response.plan);
             }
             log(
                 &self.config.log_dir,
                 "info",
                 "ack_pick_fallback",
-                vec![("chat", json!(entry.chat_guid)), ("detail", json!(why))],
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("detail", json!(response.reason)),
+                ],
             );
         } else if self.config.ack_method == "model" {
             log(
@@ -1107,12 +1115,13 @@ impl Bridge {
                 ],
             );
         }
-        react::pick(
+        let (tapback, reason) = react::pick(
             text,
             &self.config.ack_rules,
             &self.config.ack_default,
             &attachments,
-        )
+        );
+        (tapback, reason, None)
     }
 
     /// Put the tapback on this thread, once. `text` is what the reaction is chosen from.
@@ -1123,9 +1132,10 @@ impl Bridge {
         {
             return;
         }
-        let (tapback, reason) = self.choose_reaction(entry, text);
+        let (tapback, reason, plan) = self.choose_reaction(entry, text);
         entry.reaction = tapback.clone();
         entry.reaction_reason = reason.clone();
+        entry.plan = plan.clone().unwrap_or_default();
         if self.options.dry_run {
             log(
                 &self.config.log_dir,
@@ -1199,6 +1209,15 @@ impl Bridge {
                 "ack_fallback",
                 vec![("ok", json!(sent.ok)), ("detail", json!(sent.detail))],
             );
+        }
+
+        // The plan goes last among the immediate signals, so the order they see is: tapback, then
+        // one line about what is happening, then nothing until the answer. A model that planned
+        // anyway is better than a silent minute of thinking.
+        if !entry.plan.is_empty() {
+            let plan = entry.plan.clone();
+            self.state.stat("plans", 1);
+            self.send_entry(entry, &plan);
         }
     }
 

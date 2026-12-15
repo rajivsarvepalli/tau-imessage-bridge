@@ -228,6 +228,10 @@ pub struct Config {
     pub ack_pick_model: Option<String>,
     pub ack_pick_timeout: f64,
     pub ack_pick_thinking: String,
+    /// Tell them what you are about to do, before doing it. Only the model call can answer this
+    /// early, so a plan needs `ack.method = "model"`.
+    pub plan_enabled: bool,
+    pub plan_max_chars: usize,
 
     pub agent_binary: String,
     pub agent_model: Option<String>,
@@ -522,6 +526,8 @@ impl Config {
             ack_pick_model: ack.opt_str("pick_model"),
             ack_pick_timeout: ack.f64_or("pick_timeout_seconds", 30.0),
             ack_pick_thinking: ack.str_or("pick_thinking", "off"),
+            plan_enabled: ack.bool_or("plan", true),
+            plan_max_chars: ack.i64_or("plan_max_chars", 120).max(0) as usize,
 
             agent_binary: agent.str_or("binary", "tau"),
             agent_model: agent.opt_str("model"),
@@ -623,6 +629,10 @@ impl Config {
         require(
             self.ack_pick_timeout >= 2.0,
             "ack.pick_timeout_seconds must be at least 2",
+        )?;
+        require(
+            self.plan_max_chars >= 20,
+            "ack.plan_max_chars must be at least 20 characters",
         )?;
         require(
             self.typing_interval >= 0.5,

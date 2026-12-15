@@ -1524,3 +1524,104 @@ fn catch_up_mode_answers_what_is_already_there() {
     assert_eq!(bridge.tick(&mut HashMap::new(), true).expect("tick"), 1);
     assert_eq!(delivery.sent().len(), 1);
 }
+
+// -- plan, then outcome ---------------------------------------------------
+
+#[test]
+fn a_long_task_sends_the_tapback_then_the_plan_then_the_answer() {
+    let mut h = Harness::new(json!({"ack": {"method": "model"}}));
+    h.agent
+        .set_picker_reply("like\nReading the invoice folder now.");
+    h.rebuild(options(false, true, ""));
+    h.inbound("did the invoice go out?");
+    h.poll_now();
+    assert_eq!(h.reacted().len(), 1, "the reaction still goes first");
+    assert_eq!(
+        h.sent(),
+        vec![
+            (
+                FRIEND_CHAT.to_string(),
+                "Reading the invoice folder now".to_string()
+            ),
+            (FRIEND_CHAT.to_string(), "On it.".to_string()),
+        ],
+        "the plan arrives while the work is still going, the answer afterwards"
+    );
+    assert!(
+        h.prompts()[0].contains("plan already sent to them"),
+        "the turn must know the plan went: {}",
+        h.prompts()[0]
+    );
+}
+
+#[test]
+fn a_tapback_and_a_quick_answer_send_one_bubble() {
+    let mut h = Harness::new(json!({"ack": {"method": "model"}}));
+    h.agent.set_picker_reply("laugh");
+    h.rebuild(options(false, true, ""));
+    h.inbound("lmao look at this");
+    h.poll_now();
+    assert_eq!(
+        h.sent(),
+        vec![(FRIEND_CHAT.to_string(), "On it.".to_string())]
+    );
+}
+
+#[test]
+fn the_plan_counts_against_the_hourly_budget() {
+    // It is a message they receive, so it is a message the budget is about.
+    let mut h =
+        Harness::new(json!({"ack": {"method": "model"}, "limits": {"max_replies_per_hour": 1}}));
+    h.agent
+        .set_picker_reply("like\nDigging through the receipts now.");
+    h.rebuild(options(false, true, ""));
+    h.inbound("did the invoice go out?");
+    h.poll_now();
+    assert_eq!(
+        h.sent(),
+        vec![(
+            FRIEND_CHAT.to_string(),
+            "Digging through the receipts now".to_string()
+        )],
+        "the plan used the hour's one reply, so the outcome waits"
+    );
+    assert!(h.kinds().contains(&"rate_limited".to_string()));
+}
+
+#[test]
+fn plans_are_counted() {
+    let mut h = Harness::new(json!({"ack": {"method": "model"}}));
+    h.agent.set_picker_reply("like\nRebuilding the site now.");
+    h.rebuild(options(false, true, ""));
+    h.inbound("is the site back up?");
+    h.poll_now();
+    assert_eq!(h.bridge.state.stats()["plans"], 1);
+}
+
+#[test]
+fn a_rehearsal_sends_no_plan() {
+    // A rehearsal asks no model, and the plan comes from that same call. Nothing is invented.
+    let mut h = Harness::new(json!({"ack": {"method": "model"}}));
+    h.agent.set_picker_reply("like\nChecking the logs now.");
+    h.dry_run();
+    h.inbound("did the deploy land?");
+    h.poll_now();
+    assert!(h.agent.picker_calls().is_empty());
+    assert!(h.sent().is_empty());
+    assert!(h.kinds().contains(&"would_react".to_string()));
+    assert!(!h.kinds().contains(&"sent".to_string()));
+}
+
+#[test]
+fn a_regex_acknowledgement_never_invents_a_plan() {
+    // The regex read cannot say what the harness is about to do, so method=tapback sends the
+    // reaction and nothing else.
+    let mut h = Harness::new(json!({"ack": {"method": "tapback"}}));
+    h.inbound("did the invoice go out?");
+    h.poll_now();
+    assert_eq!(h.reacted()[0].1, "question");
+    assert_eq!(
+        h.sent(),
+        vec![(FRIEND_CHAT.to_string(), "On it.".to_string())]
+    );
+}
