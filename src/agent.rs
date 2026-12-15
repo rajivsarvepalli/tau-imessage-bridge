@@ -472,6 +472,12 @@ pub fn clean_reply(raw: &str, config: &Config) -> String {
     if config.strip_markdown {
         text = strip_markdown(&text);
     }
+    // Links are decided on their own, apart from `strip_markdown`: even a caller who keeps every
+    // other mark-up usually wants `[invoice](https://…)` to arrive as a link rather than as
+    // bracketed punctuation on a phone.
+    if config.links != "keep" {
+        text = rewrite_links(&text, &config.links);
+    }
     text = Regex::new(r"[ \t]+\n")
         .unwrap()
         .replace_all(&text, "\n")
@@ -543,14 +549,10 @@ fn expand_inline(text: &str) -> String {
             if let Some(closed) = find_run(&chars, index + 1, ']') {
                 if closed + 1 < chars.len() && chars[closed + 1] == '(' {
                     if let Some(paren) = find_run(&chars, closed + 2, ')') {
+                        // Left whole for rewrite_links, which applies the configured policy.
                         let label: String = chars[index + 1..closed].iter().collect();
                         let url: String = chars[closed + 2..paren].iter().collect();
-                        let url = url.trim();
-                        if url.is_empty() {
-                            out.push_str(&label);
-                        } else {
-                            out.push_str(&format!("{label} ({url})"));
-                        }
+                        out.push_str(&format!("[{label}]({})", url.trim()));
                         index = paren + 1;
                         continue;
                     }
@@ -597,6 +599,72 @@ fn is_emphasis_open(chars: &[char], start: usize) -> bool {
     }
 }
 
+/// Turn `[label](url)` into whatever `reply.links` asks for.
+///
+/// `url_only` is the default because iMessage previews a bare URL, and because the sentence does not
+/// have to name the link a second time — these bubbles are meant to be short.
+pub fn rewrite_links(text: &str, policy: &str) -> String {
+    static LINK: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let link = LINK.get_or_init(|| Regex::new(r"\[([^\]]*)\]\(([^)\s][^)]*)\)").unwrap());
+    match policy {
+        "text_only" => link
+            .replace_all(text, |caps: &regex::Captures| caps[1].to_string())
+            .into_owned(),
+        "text_and_url" => link
+            .replace_all(text, |caps: &regex::Captures| {
+                let (label, url) = (caps[1].trim(), caps[2].trim());
+                if label.is_empty() {
+                    url.to_string()
+                } else {
+                    format!("{label} ({url})")
+                }
+            })
+            .into_owned(),
+        _ => link
+            .replace_all(text, |caps: &regex::Captures| {
+                let url = caps[2].trim();
+                if url.is_empty() {
+                    caps[1].to_string()
+                } else {
+                    url.to_string()
+                }
+            })
+            .into_owned(),
+    }
+}
+
+/// A line that is nothing but a URL: how a link belongs in a text, on its own line, whole, where the
+/// preview can render it.
+fn is_bare_url(line: &str) -> bool {
+    let trimmed = line.trim();
+    (trimmed.starts_with("http://") || trimmed.starts_with("https://")) && !trimmed.contains(' ')
+}
+
+/// Split trailing link lines off the answer, so cutting the prose never cuts a link in half.
+fn split_trailing_links(text: &str) -> (String, Vec<String>) {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut links: Vec<String> = Vec::new();
+    // Two at most. An answer with a wall of links is not a text message any more.
+    while links.len() < 2 {
+        let last = lines
+            .last()
+            .map(|line| line.trim().to_string())
+            .unwrap_or_default();
+        if !is_bare_url(&last) {
+            break;
+        }
+        links.insert(0, lines.pop().unwrap_or_default().trim().to_string());
+        while lines
+            .last()
+            .map(|line| line.trim().is_empty())
+            .unwrap_or(false)
+        {
+            lines.pop();
+        }
+    }
+    (lines.join("\n"), links)
+}
+
 fn find_run(chars: &[char], from: usize, needle: char) -> Option<usize> {
     (from..chars.len()).find(|&i| chars[i] == needle)
 }
@@ -606,10 +674,29 @@ fn find_run(chars: &[char], from: usize, needle: char) -> Option<usize> {
 /// A truncated answer that stops mid-word reads as a bug; one that stops at a full stop reads as
 /// a person who had to go. The ellipsis says which it was.
 pub fn truncate(text: &str, limit: usize) -> String {
+    truncate_at(text, limit, true)
+}
+
+fn truncate_at(text: &str, limit: usize, reserve_links: bool) -> String {
     let chars: Vec<char> = text.chars().collect();
     if chars.len() <= limit {
         return text.to_string();
     }
+    if reserve_links {
+        let (body, links) = split_trailing_links(text);
+        if !links.is_empty() {
+            let tail = links.join("\n");
+            let budget = limit.saturating_sub(tail.chars().count() + 1);
+            if budget >= 40 {
+                let cut = truncate_at(&body, budget, false);
+                return format!("{cut}\n{tail}");
+            }
+        }
+    }
+
+    // `reserve_links` is set once, at the top: the last couple of lines are kept whole and the prose
+    // above them is cut by the ordinary sentence-boundary rule. Letting the recursion reserve again
+    // would keep every link in a wall of them and cut all the words instead.
     let head: String = chars[..limit].iter().collect();
     for stop in [". ", "! ", "? ", "\n"] {
         if let Some(index) = head.rfind(stop) {

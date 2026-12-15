@@ -22,6 +22,9 @@ not do.
   follow-ups that need a decision.
 - When blocking an out-of-tier request, send one line: who asked, for what, and that you declined.
 - Plain text only. No markdown headers, tables, or filler bullets in texts.
+- A link that IS the answer belongs in the message: put it on its own final line as a bare URL, and
+  say no more about it. One per message at most; iMessage renders it as a preview. If the link needs
+  explaining, the sentence before it is where that goes.
 
 ## Output contract
 - Answer with the message text and nothing else: no fences, no quotes, no "Reply:" label, no
