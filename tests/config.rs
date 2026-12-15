@@ -229,3 +229,76 @@ fn a_negative_history_is_a_config_error() {
         assert!(error.to_string().contains(key), "{key}: {error}");
     }
 }
+
+#[test]
+fn working_files_default_to_where_the_os_cleans_them() {
+    // A thread's working directory holds the harness transcript and whatever the task wrote: reports,
+    // downloads, half-built things. Keeping those forever is how a support directory quietly grows to
+    // gigabytes, and nothing in the bridge needs them after the turn is answered.
+    let dir = support::TempDir::new("default-work");
+    let path = dir.join("config.json");
+    let mut payload = support::payload(&dir, "/tmp/chat.db");
+    payload.remove("agent");
+    std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+    let config = Config::load(Some(&path.to_string_lossy())).expect("work_root is optional");
+    let scratch = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+    assert!(
+        config.work_root.starts_with(scratch.trim_end_matches('/')),
+        "{} is not under {scratch}",
+        config.work_root
+    );
+    assert!(
+        config.work_root.ends_with("iMessageBridge/work"),
+        "{}",
+        config.work_root
+    );
+}
+
+#[test]
+fn work_root_expands_tmpdir_when_written_by_hand() {
+    let f = fixture(json!({"agent": {"work_root": "$TMPDIR/bridge-manual"}}));
+    let scratch = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+    assert!(
+        f.config
+            .work_root
+            .starts_with(scratch.trim_end_matches('/')),
+        "{}",
+        f.config.work_root
+    );
+    assert!(
+        f.config.work_root.ends_with("bridge-manual"),
+        "{}",
+        f.config.work_root
+    );
+}
+
+#[test]
+fn only_the_working_directory_moves_out_of_the_supported_location() {
+    // Losing a watermark would re-send an old message, so logs and state stay in Application Support
+    // forever. Only the throwaway working files move. The paths are read from the published example,
+    // because the test fixture pins every one of them.
+    let published =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.json"))
+            .expect("config.example.json");
+    let parsed: serde_json::Value = serde_json::from_str(&published).expect("valid json");
+    assert_eq!(
+        parsed["agent"]["work_root"].as_str(),
+        Some("$TMPDIR/iMessageBridge/work"),
+        "working files go where the OS reclaims them"
+    );
+    // The database is Apple's, and the paths under `logging` are the bridge's memory. Neither is
+    // scratch.
+    assert!(
+        !parsed["chat_database"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("TMPDIR"),
+        "the store is not a scratch file"
+    );
+    for (key, value) in parsed["logging"].as_object().expect("a logging block") {
+        assert!(
+            !value.as_str().unwrap_or_default().contains("TMPDIR"),
+            "logging.{key} is not a scratch file"
+        );
+    }
+}

@@ -581,3 +581,42 @@ fn walk(dir: &Path) -> Vec<(String, String)> {
     }
     out
 }
+
+#[test]
+fn the_scratch_root_is_where_the_scratch_lives() {
+    // `paths::scratch_root` is `$TMPDIR` or `/tmp`, and the work root hangs off it. The guarantee the
+    // rest of the design rests on is that this is not under Application Support.
+    let root = imessage_bridge::paths::scratch_root();
+    let text = root.to_string_lossy().to_string();
+    assert!(
+        text == "/tmp" || text.contains("/T") || text.ends_with('/'),
+        "{text}"
+    );
+    let work = imessage_bridge::paths::default_work_root();
+    assert!(work.starts_with(&root), "{work:?} is not under {root:?}");
+    assert!(
+        work.to_string_lossy().ends_with("iMessageBridge/work"),
+        "{work:?}"
+    );
+    assert!(
+        !work.to_string_lossy().contains("Application Support"),
+        "working files are reclaimable on purpose"
+    );
+}
+
+#[test]
+fn the_uninstall_script_says_where_the_working_directories_are() {
+    // The directories moved out of $SUPPORT, so the script that talks about deleting them has to
+    // name the new place rather than imply they are still there.
+    let text =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/uninstall.sh"))
+            .expect("scripts/uninstall.sh");
+    assert!(
+        text.contains("iMessageBridge/work"),
+        "the scratch path is named"
+    );
+    assert!(
+        text.contains("the OS reclaims them") || text.contains("the OS cleans this"),
+        "it says why they are left alone"
+    );
+}
