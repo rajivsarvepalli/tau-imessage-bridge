@@ -1625,3 +1625,32 @@ fn a_regex_acknowledgement_never_invents_a_plan() {
         vec![(FRIEND_CHAT.to_string(), "On it.".to_string())]
     );
 }
+
+#[test]
+fn a_verbosity_drift_shows_in_the_log() {
+    // Not rewritten, not refused: logged, so "the answers got long" is visible without reading every
+    // thread by hand.
+    let mut h = Harness::new(json!({"reply": {"soft_max_chars": 20}}));
+    h.agent
+        .set_reply("This is a considerably longer answer than the configured patience allows.");
+    h.rebuild(options(false, true, ""));
+    h.inbound("hi");
+    h.poll_now();
+    let event = h.last_event("verbose_reply");
+    assert_ne!(event, serde_json::Value::Null, "the drift was logged");
+    assert_eq!(event["bubbles"], json!(1));
+    assert_eq!(
+        h.sent()[0].1,
+        "This is a considerably longer answer than the configured patience allows.",
+        "and the answer still went out whole"
+    );
+}
+
+#[test]
+fn a_short_answer_is_not_flagged() {
+    let mut h = Harness::new(json!({"reply": {"soft_max_chars": 220}}));
+    h.rebuild(options(false, true, ""));
+    h.inbound("hi");
+    h.poll_now();
+    assert!(!h.kinds().contains(&"verbose_reply".to_string()));
+}
