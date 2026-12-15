@@ -243,6 +243,13 @@ pub struct Config {
     pub strip_markdown: bool,
     pub no_reply_token: String,
     pub split_token: String,
+    /// How many bubbles one answer may become. Anything past the last one is joined into it rather
+    /// than dropped: fewer texts, no lost information.
+    pub max_bubbles: usize,
+    /// Above this many characters the reply is logged as `verbose_reply`. It still goes out — the
+    /// point is that drift in the model's brevity is visible in the log, not that the bridge should
+    /// silently rewrite somebody's answer.
+    pub soft_max_chars: usize,
     pub failure_text: String,
     pub typing_placeholder: String,
     pub typing_indicator: bool,
@@ -545,6 +552,8 @@ impl Config {
             strip_markdown: reply.bool_or("strip_markdown", true),
             no_reply_token: reply.str_or("no_reply_token", "NO_REPLY"),
             split_token: reply.str_or("split_token", ""),
+            max_bubbles: reply.i64_or("max_bubbles", 2).clamp(1, 10) as usize,
+            soft_max_chars: reply.i64_or("soft_max_chars", 220).max(0) as usize,
             failure_text: reply.str_or(
                 "failure_text",
                 "Something broke on my end. Try again in a minute.",

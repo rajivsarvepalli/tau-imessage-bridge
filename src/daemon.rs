@@ -934,7 +934,21 @@ impl Bridge {
             );
             return;
         }
-        let parts = agent::split_messages(text, &self.config.split_token);
+        let parts = agent::fit_bubbles(text, &self.config);
+        if text.chars().count() > self.config.soft_max_chars {
+            // Not an error, and not a rewrite: the log is where "the answers are getting long"
+            // becomes visible without the operator reading every thread.
+            log(
+                &self.config.log_dir,
+                "info",
+                "verbose_reply",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("chars", json!(text.chars().count())),
+                    ("bubbles", json!(parts.len())),
+                ],
+            );
+        }
         if self.options.dry_run {
             for part in &parts {
                 log(

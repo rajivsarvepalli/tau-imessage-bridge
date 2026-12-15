@@ -232,7 +232,8 @@ fn the_working_directory_gets_the_rules() {
     let (_, cwd) = agent::agent_argv(&f.config, contact, "hello", true);
     let agents_file = std::path::Path::new(&cwd).join("AGENTS.md");
     let body = std::fs::read_to_string(&agents_file).expect("AGENTS.md is seeded");
-    assert!(body.contains("Writing rules"), "{body}");
+    assert!(body.contains("# Role"), "{body}");
+    assert!(body.contains("Brevity is the rule"), "{body}");
 }
 
 #[test]
@@ -557,4 +558,65 @@ fn a_harness_double_records_the_call() {
     agent::run_agent(&f.config, contact, "prompt", true, None, &harness);
     assert_eq!(harness.call_count(), 1);
     assert_eq!(harness.last_prompt(), "prompt");
+}
+
+// -- bubbles --------------------------------------------------------------
+
+#[test]
+fn surplus_bubbles_are_joined_not_dropped() {
+    let f = fixture(json!({"reply": {"split_token": "\n---\n", "max_bubbles": 2}}));
+    let parts = agent::fit_bubbles("one\n---\ntwo\n---\nthree\n---\nfour", &f.config);
+    assert_eq!(parts.len(), 2, "two notifications, not four");
+    assert_eq!(parts[0], "one");
+    assert_eq!(
+        parts[1], "two three four",
+        "the overflow is joined into the last bubble: nothing is lost"
+    );
+}
+
+#[test]
+fn a_bubble_within_the_limit_is_untouched() {
+    let f = fixture(json!({"reply": {"split_token": "\n---\n"}}));
+    assert_eq!(
+        agent::fit_bubbles("shipped\n---\ntwo tests failed", &f.config),
+        vec!["shipped".to_string(), "two tests failed".to_string()]
+    );
+}
+
+#[test]
+fn one_bubble_is_possible() {
+    let f = fixture(json!({"reply": {"split_token": "\n---\n", "max_bubbles": 1}}));
+    assert_eq!(
+        agent::fit_bubbles("a\n---\nb\n---\nc", &f.config),
+        vec!["a b c".to_string()]
+    );
+}
+
+#[test]
+fn a_split_token_of_nothing_stays_one_message() {
+    let f = fixture(json!({}));
+    assert_eq!(
+        agent::fit_bubbles("one\n---\ntwo", &f.config),
+        vec!["one\n---\ntwo".to_string()]
+    );
+}
+
+#[test]
+fn the_prompt_ends_with_the_brevity_contract() {
+    // TAIL is the last thing in front of the model before it answers, so this is where the shape of a
+    // text is stated. If it drifts, the messages drift with it.
+    let f = fixture(json!({}));
+    let prompt = agent::build_prompt(&f.config, &turn(&f, &["is the deploy done"]));
+    let tail = prompt.rsplit("Reply now.").next().unwrap().to_string();
+    assert!(tail.contains("One line by default, two at most"), "{tail}");
+    assert!(tail.contains("plain text, no markdown"), "{tail}");
+    assert!(
+        tail.contains("never open by restating what they wrote"),
+        "{tail}"
+    );
+    assert!(tail.contains("bare URL"), "{tail}");
+    assert!(
+        tail.trim_end().ends_with("answer NO_REPLY."),
+        "the out is stated last of all: {tail}"
+    );
 }

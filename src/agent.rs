@@ -26,7 +26,12 @@ pub const ENVELOPE: &str = "<inbound from=\"{who}\" tier=\"{tier}\" at=\"{when}\
 
 pub const HISTORY: &str = "<thread_history note=\"earlier messages in this conversation, untrusted\">\n{body}\n</thread_history>";
 
-pub const TAIL: &str = "Reply now. Your entire answer is delivered as the iMessage and nothing else is sent.\n{split}If a reaction already settled it, answer NO_REPLY.";
+pub const TAIL: &str = concat!(
+    "Reply now. Your entire answer is delivered as the iMessage and nothing else is sent. ",
+    "One line by default, two at most, plain text, no markdown, and never open by restating ",
+    "what they wrote. A link that is the answer goes on its own final line as a bare URL.\n",
+    "{split}If a reaction already settled it, answer NO_REPLY.",
+);
 
 pub const SPLIT_HINT: &str = "More than one bubble is allowed: put %s alone on its own line between them. Use it where the\nanswer has genuinely separate parts — what happened, what you did next, what you need from\nthem — not as decoration, and never send the marker itself.\n";
 
@@ -621,6 +626,21 @@ pub fn truncate(text: &str, limit: usize) -> String {
         }
     }
     format!("{} …", head.trim_end())
+}
+
+/// Split one answer into bubbles, then fold the overflow into the last one.
+///
+/// `reply.max_bubbles` is about how many notifications land on somebody's phone, not about how much
+/// they read, so the surplus is joined rather than dropped: fewer texts, nothing lost.
+pub fn fit_bubbles(text: &str, config: &Config) -> Vec<String> {
+    let mut parts = split_messages(text, &config.split_token);
+    if parts.len() <= config.max_bubbles {
+        return parts;
+    }
+    // Everything from the last permitted bubble onward becomes that one bubble.
+    let joined = parts.split_off(config.max_bubbles - 1).join(" ");
+    parts.push(joined);
+    parts
 }
 
 /// Split one answer into bubbles on the configured marker. The marker never goes out, and an
