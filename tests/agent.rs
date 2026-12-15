@@ -670,3 +670,103 @@ fn a_turn_without_a_plan_does_not_mention_one() {
     let prompt = agent::build_prompt(&f.config, &turn(&f, &["hi"]));
     assert!(!prompt.contains("plan already sent"), "{prompt}");
 }
+
+// -- the history window ---------------------------------------------------
+
+fn them(rowid: i64, text: &str) -> Msg {
+    Msg {
+        rowid,
+        text: text.to_string(),
+        handle: "+15551234567".to_string(),
+        ..Default::default()
+    }
+}
+
+fn me(rowid: i64, text: &str) -> Msg {
+    Msg {
+        rowid,
+        text: text.to_string(),
+        from_me: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn the_history_window_counts_their_messages_not_rows() {
+    // Newest first, which is how the store returns them.
+    let rows = vec![
+        me(20, "shipped"),
+        them(19, "thanks"),
+        me(18, "on it"),
+        them(17, "did the tests pass"),
+        me(16, "all green"),
+        me(15, "pushed"),
+        them(14, "run the suite"),
+        them(13, "the deploy is broken"),
+        me(12, "looking"),
+        them(11, "hello"),
+        them(10, "are you there"),
+        me(9, "and a reply nobody asked for"),
+    ];
+    let window = agent::history_window(rows, 5, 40);
+    let theirs: Vec<i64> = window
+        .iter()
+        .filter(|msg| !msg.from_me)
+        .map(|msg| msg.rowid)
+        .collect();
+    assert_eq!(theirs, vec![19, 17, 14, 13, 11], "the last five from them");
+    // What the bridge said in between stays, so "thanks" still has something to be thanks for.
+    let mine: Vec<i64> = window
+        .iter()
+        .filter(|msg| msg.from_me)
+        .map(|msg| msg.rowid)
+        .collect();
+    assert_eq!(mine, vec![20, 18, 16, 15, 12]);
+}
+
+#[test]
+fn a_thread_of_only_bridge_noise_still_reaches_five_of_theirs() {
+    // The old rule - the last eight rows - would have carried eight of the bridge's own sentences
+    // and none of the things that prompted them.
+    let mut rows = vec![them(100, "the question")];
+    for rowid in (20..100).rev() {
+        rows.push(me(rowid, "talking to myself"));
+    }
+    let window = agent::history_window(rows, 5, 40);
+    assert_eq!(
+        window.len(),
+        40,
+        "the ceiling is rows, the window is theirs"
+    );
+    assert_eq!(
+        window.iter().filter(|msg| !msg.from_me).count(),
+        1,
+        "one of theirs, everything between"
+    );
+}
+
+#[test]
+fn the_window_still_respects_a_hard_ceiling() {
+    let rows: Vec<Msg> = (0..100)
+        .rev()
+        .map(|rowid| {
+            if rowid % 2 == 0 {
+                me(rowid, "a")
+            } else {
+                them(rowid, "b")
+            }
+        })
+        .collect();
+    assert_eq!(agent::history_window(rows, 5, 6).len(), 6);
+}
+
+#[test]
+fn a_window_of_zero_loads_no_history_at_all() {
+    assert!(agent::history_window(vec![them(1, "x")], 0, 40).is_empty());
+}
+
+#[test]
+fn a_short_thread_is_the_whole_thread() {
+    let rows = vec![me(3, "ok"), them(2, "hi"), me(1, "hey")];
+    assert_eq!(agent::history_window(rows, 5, 40).len(), 3);
+}

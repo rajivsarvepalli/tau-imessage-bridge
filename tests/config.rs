@@ -195,3 +195,37 @@ impl<T> OrPanic<T> for Result<T, imessage_bridge::Error> {
         }
     }
 }
+
+#[test]
+fn history_is_counted_in_their_messages_by_default() {
+    // Five of theirs, everything the bridge said between, and a ceiling on rows so a thread that is
+    // mostly attachments cannot blow the token budget. The ceiling is not the window.
+    let f = fixture(json!({}));
+    assert_eq!(f.config.history_user_messages, 5);
+    assert_eq!(f.config.history_lookback, 40);
+}
+
+#[test]
+fn history_can_be_widened_or_switched_off() {
+    let f = fixture(json!({"history_user_messages": 2, "history_lookback_messages": 12}));
+    assert_eq!(f.config.history_user_messages, 2);
+    assert_eq!(f.config.history_lookback, 12);
+    let off = fixture(json!({"history_user_messages": 0}));
+    assert_eq!(
+        off.config.history_user_messages, 0,
+        "0 means no history at all"
+    );
+}
+
+#[test]
+fn a_negative_history_is_a_config_error() {
+    for key in ["history_user_messages", "history_lookback_messages"] {
+        let dir = support::TempDir::new("negative-history");
+        let path = dir.join("config.json");
+        let mut payload = support::payload(&dir, "/tmp/chat.db");
+        support::merge(&mut payload, serde_json::json!({ key: -1 }));
+        std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+        let error = Config::load(Some(&path.to_string_lossy())).expect_err("negative");
+        assert!(error.to_string().contains(key), "{key}: {error}");
+    }
+}
