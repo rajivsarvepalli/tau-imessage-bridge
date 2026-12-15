@@ -1,0 +1,1501 @@
+//! The loop: watch for incoming texts, acknowledge, ask the harness, answer.
+//!
+//! One thread at a time, oldest thread first. Serial on purpose: two runs editing the same
+//! checkout because two texts landed a second apart is worse than a two second wait.
+//!
+//! Two things are injected rather than called directly — [`crate::send::Delivery`] for anything
+//! that leaves the Mac, [`crate::agent::Harness`] for the model call — so the whole loop can be
+//! driven in a test without Messages, without a model, and without a permission grant.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use serde_json::{Value, json};
+
+use crate::agent::{self, AgentResult, Harness, Turn};
+use crate::config::{Config, Contact};
+use crate::db::{self, ChatStore, Msg};
+use crate::logging::{clip, log};
+use crate::media;
+use crate::paths::now;
+use crate::probe::{self, ProbeSpec};
+use crate::react;
+use crate::send::Delivery;
+use crate::state::{State, pause_active};
+
+/// How long an incomplete batch may sit before it is answered anyway. Somebody typing a novel
+/// should not hold the reply hostage past half a minute.
+const BATCH_DEADLINE_SECONDS: f64 = 30.0;
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// Log and decide, but send nothing.
+    pub dry_run: bool,
+    /// Ask the harness. Off only for `--no-agent`, where the acknowledgement is the whole point.
+    pub use_agent: bool,
+    /// Answer with this text instead of asking the harness. For plumbing tests.
+    pub fake_reply: String,
+}
+
+impl Default for Options {
+    /// The way the daemon runs: not a rehearsal, and the harness does the thinking.
+    fn default() -> Options {
+        Options {
+            dry_run: false,
+            use_agent: true,
+            fake_reply: String::new(),
+        }
+    }
+}
+
+/// The typing indicator for the length of a turn.
+///
+/// One pulse lasts about a second and a turn lasts minutes, so the effect has to be repeated from
+/// a second thread until the harness comes back. It gives up after two refusals rather than
+/// fighting: a refusal usually means the composer already holds text, which means somebody is
+/// typing there, and stealing their keystrokes to fake a bubble is worse than showing nothing.
+///
+/// The daemon's own loop is blocked in the harness call for the duration, so nothing else is
+/// competing for the Accessibility API while this runs.
+pub struct Ticker {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<TickerReport>>,
+    interval: f64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TickerReport {
+    pub pulses: usize,
+    pub reason: String,
+}
+
+impl Ticker {
+    /// No floor on `interval`: Config rejects `typing_interval_seconds` below 0.5, and clamping
+    /// again here would quietly ignore whatever the operator configured.
+    pub fn start(
+        delivery: Arc<dyn Delivery + Send + Sync>,
+        interval: f64,
+        give_up_after: usize,
+    ) -> Ticker {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let give_up_after = give_up_after.max(1);
+        let thread = std::thread::Builder::new()
+            .name("typing-ticker".into())
+            .spawn(move || {
+                let mut report = TickerReport::default();
+                let mut refused = 0usize;
+                // Pulse first, then wait: they should see the bubble start when the work starts,
+                // not two and a half seconds after it did.
+                loop {
+                    if flag.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let outcome = delivery.typing_hint(1, 8.0);
+                    if outcome.ok {
+                        report.pulses += 1;
+                        refused = 0;
+                    } else {
+                        refused += 1;
+                        report.reason = clip(&outcome.detail, 200);
+                        if refused >= give_up_after {
+                            break;
+                        }
+                    }
+                    if sleep_until(&flag, interval) {
+                        break;
+                    }
+                }
+                report
+            });
+        Ticker {
+            stop,
+            thread: thread.ok(),
+            interval,
+        }
+    }
+
+    /// Stop the thread and hand back what it did. One pulse can take a second, so the join is
+    /// bounded: a hung helper must not hang the loop that is trying to report on it.
+    pub fn stop(mut self) -> TickerReport {
+        self.stop.store(true, Ordering::Relaxed);
+        let Some(handle) = self.thread.take() else {
+            return TickerReport::default();
+        };
+        // Bounded join: `join` has no timeout, so poll the thread's own completion instead.
+        let deadline = now() + self.interval + 6.0;
+        while !handle.is_finished() && now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        handle.join().unwrap_or_default()
+    }
+}
+
+fn sleep_until(flag: &AtomicBool, seconds: f64) -> bool {
+    let deadline = now() + seconds;
+    while now() < deadline {
+        if flag.load(Ordering::Relaxed) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    flag.load(Ordering::Relaxed)
+}
+
+/// A burst of messages in one thread, waiting for the thread to go quiet.
+#[derive(Debug, Clone)]
+pub struct Pending {
+    pub chat_guid: String,
+    pub contact: Contact,
+    pub handle: String,
+    pub messages: Vec<Msg>,
+    pub first_seen: f64,
+    pub last_seen: f64,
+    pub reaction: String,
+    pub reaction_reason: String,
+    pub read_marked: bool,
+    pub thread_opened: bool,
+    /// Non-zero while a pause holds this burst: the messages are kept, not dropped, and are
+    /// answered the moment the pause lifts.
+    pub held_until: f64,
+}
+
+impl Pending {
+    pub fn new(chat_guid: &str, contact: Contact, handle: &str, at: f64) -> Pending {
+        Pending {
+            chat_guid: chat_guid.to_string(),
+            contact,
+            handle: handle.to_string(),
+            messages: Vec::new(),
+            first_seen: at,
+            last_seen: at,
+            reaction: String::new(),
+            reaction_reason: String::new(),
+            read_marked: false,
+            thread_opened: false,
+            held_until: 0.0,
+        }
+    }
+
+    /// The batch is finished with when it is big enough, when the thread has gone quiet, or when
+    /// it has been waiting too long — whichever comes first.
+    pub fn ready(&self, config: &Config, at: f64) -> bool {
+        if self.messages.len() >= config.max_messages_per_turn as usize {
+            return true;
+        }
+        if at - self.first_seen > BATCH_DEADLINE_SECONDS {
+            return true;
+        }
+        at - self.last_seen >= config.quiet_seconds
+    }
+}
+
+pub struct Bridge {
+    pub config: Config,
+    pub state: State,
+    pub options: Options,
+    pub store: Option<ChatStore>,
+    pub delivery: Arc<dyn Delivery + Send + Sync>,
+    pub harness: Arc<dyn Harness + Send + Sync>,
+    pub started: f64,
+    pub pause_file: String,
+    reopen_allowed_at: f64,
+    paused_logged: bool,
+    last_turn: HashMap<String, f64>,
+    last_heartbeat: f64,
+    last_db_error: f64,
+}
+
+impl Bridge {
+    /// Wire a bridge to Messages and the configured harness.
+    pub fn new(config: Config, state: State, options: Options) -> Bridge {
+        let delivery = Arc::new(crate::send::Messenger::from_config(&config));
+        Bridge::with_wiring(
+            config,
+            state,
+            options,
+            delivery,
+            Arc::new(agent::Subprocess),
+        )
+    }
+
+    /// Wire a bridge to anything that can deliver and anything that can answer. This is the
+    /// embedding and testing seam.
+    pub fn with_wiring(
+        config: Config,
+        state: State,
+        options: Options,
+        delivery: Arc<dyn Delivery + Send + Sync>,
+        harness: Arc<dyn Harness + Send + Sync>,
+    ) -> Bridge {
+        let pause_file = Path::new(&state.path)
+            .parent()
+            .map(|p| p.join("PAUSE"))
+            .unwrap_or_else(|| Path::new("PAUSE").to_path_buf())
+            .to_string_lossy()
+            .into_owned();
+        Bridge {
+            config,
+            state,
+            options,
+            store: None,
+            delivery,
+            harness,
+            started: now(),
+            pause_file,
+            reopen_allowed_at: 0.0,
+            paused_logged: false,
+            last_turn: HashMap::new(),
+            last_heartbeat: 0.0,
+            last_db_error: 0.0,
+        }
+    }
+
+    // -- setup -------------------------------------------------------------
+
+    pub fn open(&mut self) -> Result<(), db::DatabaseUnavailable> {
+        let store = match ChatStore::open(&self.config.db_path) {
+            Ok(store) => store,
+            Err(exc) => {
+                // No Full Disk Access, or Messages is mid-rotation.
+                self.record_db_access(false, &exc.to_string());
+                return Err(exc);
+            }
+        };
+        self.store = Some(store);
+        self.record_db_access(true, "readable");
+        let seeded = self.state.data.seeded;
+        if self.config.start_mode == "new_only" && !seeded {
+            let latest = self.latest_rowid();
+            self.state.data.seeded = true;
+            self.state.set_global_watermark(latest);
+            let _ = self.state.save();
+            log(
+                &self.config.log_dir,
+                "info",
+                "seeded",
+                vec![("watermark", json!(latest))],
+            );
+        }
+        self.state.data.started_at = Some(self.started);
+        let _ = self.state.save();
+        Ok(())
+    }
+
+    pub fn latest_rowid(&self) -> i64 {
+        self.store
+            .as_ref()
+            .map(ChatStore::latest_rowid)
+            .unwrap_or(0)
+    }
+
+    /// Drop the open handle. Messages rotates chat.db, and a held handle keeps reading a file that
+    /// is no longer there, so a permission test needs it gone.
+    pub fn close_store(&mut self) {
+        if let Some(store) = self.store.take() {
+            store.close();
+        }
+    }
+
+    /// Run a check queued by `bridge probe`, in this process, with these permissions.
+    pub fn maybe_probe(&mut self) {
+        let Some(spec) = probe::take(&self.config.state_dir) else {
+            return;
+        };
+        let mut spec = spec;
+        if spec.chat.is_empty() {
+            if let Some((guid, handle)) = self.operator_targets().first().cloned() {
+                spec.chat = guid;
+                spec.handle = handle;
+            }
+        }
+        let chat_guid = spec.chat.clone();
+        // The closure needs the state to itself while the probe runs, so the probe's own
+        // arguments are borrowed field-by-field rather than through `self`.
+        let steps = {
+            let delivery: &(dyn Delivery + Send + Sync) = &*self.delivery;
+            let harness: &(dyn Harness + Send + Sync) = &*self.harness;
+            let config = &self.config;
+            let state = &mut self.state;
+            let mut on_send = |text: &str| {
+                state.note_send(&chat_guid, text);
+                state.record_reply(&chat_guid);
+            };
+            probe::run(config, &spec, delivery, harness, &mut on_send)
+        };
+        self.state.data.last_probe = Some(json!({
+            "at": now(),
+            "kind": spec.kind,
+            "chat": spec.chat,
+            "steps": steps.iter().map(|step| json!({
+                "step": step.step, "ok": step.ok, "detail": step.detail,
+            })).collect::<Vec<_>>(),
+        }));
+        let _ = self.state.save();
+        log(
+            &self.config.log_dir,
+            "info",
+            "probe_done",
+            vec![
+                ("kind", json!(spec.kind)),
+                ("summary", json!(probe::summarize(&steps))),
+            ],
+        );
+    }
+
+    /// What the daemon itself can read, recorded for `status`.
+    ///
+    /// Worth recording rather than inferring: the same check run from a terminal inherits that
+    /// terminal's Full Disk Access and happily reports "readable" while the LaunchAgent is denied.
+    pub fn record_db_access(&mut self, ok: bool, detail: &str) {
+        let before = self
+            .state
+            .data
+            .db_access
+            .as_ref()
+            .and_then(|value| value.get("ok"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        self.state.data.db_access = Some(json!({
+            "ok": ok,
+            "at": now(),
+            "detail": clip(detail, 300),
+        }));
+        let _ = self.state.save();
+        if ok && !before {
+            log(
+                &self.config.log_dir,
+                "info",
+                "db_available",
+                vec![("detail", json!(detail))],
+            );
+        }
+    }
+
+    /// Beat on the next `tick`, whatever the interval says. Used by tests and by a daemon that has
+    /// just been restarted and wants to prove it is alive immediately.
+    pub fn force_heartbeat(&mut self) {
+        self.last_heartbeat = 0.0;
+    }
+
+    pub fn watermark(&self) -> i64 {
+        self.state.global_watermark()
+    }
+
+    pub fn set_watermark(&mut self, value: i64) {
+        self.state.set_global_watermark(value);
+    }
+
+    // -- the loop ----------------------------------------------------------
+
+    pub fn run_forever(&mut self) {
+        log(
+            &self.config.log_dir,
+            "info",
+            "start",
+            vec![
+                ("dry_run", json!(self.options.dry_run)),
+                ("config", json!(self.config.path)),
+            ],
+        );
+        let mut pending: HashMap<String, Pending> = HashMap::new();
+        loop {
+            match self.tick(&mut pending, false) {
+                Ok(_) => {}
+                Err(exc) => {
+                    if now() - self.last_db_error > 60.0 {
+                        self.last_db_error = now();
+                        log(
+                            &self.config.log_dir,
+                            "error",
+                            "db_unavailable",
+                            vec![("detail", json!(exc.to_string()))],
+                        );
+                    }
+                    self.store = None;
+                    std::thread::sleep(std::time::Duration::from_secs_f64(
+                        self.config.poll_seconds.max(5.0),
+                    ));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_secs_f64(self.config.poll_seconds));
+        }
+    }
+
+    /// Prove the loop is alive. Without this, a quiet log and a stuck daemon look the same.
+    pub fn heartbeat(&mut self, at: f64) {
+        let interval = self.config.heartbeat_minutes * 60.0;
+        if at - self.last_heartbeat < interval {
+            return;
+        }
+        let latest = self.latest_rowid();
+        self.last_heartbeat = at;
+        let stats = self.state.stats();
+        self.state.data.heartbeat = Some(json!({
+            "at": at,
+            "watermark": self.watermark(),
+            "latest_rowid": latest,
+            "behind": (latest - self.watermark()).max(0),
+            "stats": stats,
+            "pid": std::process::id(),
+        }));
+        let _ = self.state.save();
+        log(
+            &self.config.log_dir,
+            "info",
+            "heartbeat",
+            match self.state.data.heartbeat.clone() {
+                Some(Value::Object(map)) => map
+                    .into_iter()
+                    .map(|(key, value)| (Box::leak(key.into_boxed_str()) as &str, value))
+                    .collect(),
+                _ => Vec::new(),
+            },
+        );
+    }
+
+    /// Try again what could not be delivered earlier. Bounded by attempts and by age.
+    pub fn flush_retries(&mut self, at: f64) -> usize {
+        let mut sent = 0;
+        for index in 0..self.state.data.retry.len() {
+            let item = &self.state.data.retry[index];
+            if State::retry_alive(item, at, 40, 12.0 * 3600.0) {
+                continue;
+            }
+            // Past the window, this is not a delayed reply but a reply nobody is waiting for any
+            // more. Sending a three-day-old "Still here —" would be worse than silence.
+            log(
+                &self.config.log_dir,
+                "info",
+                "retry_dropped",
+                vec![
+                    ("chat", json!(item.chat)),
+                    ("attempts", json!(item.attempts)),
+                    (
+                        "age_hours",
+                        json!(((at - item.since) / 3600.0 * 10.0).round() / 10.0),
+                    ),
+                    ("text", json!(clip(&item.text, 120))),
+                ],
+            );
+            self.state.data.retry[index].delivered = true;
+        }
+        self.state.compact_retries();
+
+        let due = self.state.due_retries(at);
+        for index in due {
+            let Some(item) = self.state.data.retry.get(index) else {
+                continue;
+            };
+            let (chat, text, handle) = (item.chat.clone(), item.text.clone(), item.handle.clone());
+            let outcome = self.delivery.send_text(&chat, &text, &handle, 25.0);
+            if !outcome.ok {
+                let attempts = self.state.data.retry[index].attempts.max(1);
+                self.state.retry_failed(
+                    index,
+                    &outcome.detail,
+                    (900.0f64).min(30.0 * attempts as f64),
+                );
+                log(
+                    &self.config.log_dir,
+                    "warn",
+                    "retry_failed",
+                    vec![
+                        ("chat", json!(chat)),
+                        ("attempts", json!(self.state.data.retry[index].attempts)),
+                        ("detail", json!(clip(&outcome.detail, 160))),
+                    ],
+                );
+                continue;
+            }
+            self.state.data.retry[index].delivered = true;
+            self.state.note_send(&chat, &text);
+            self.state.record_reply(&chat);
+            self.state.stat("replies", 1);
+            sent += 1;
+            log(
+                &self.config.log_dir,
+                "info",
+                "sent_after_retry",
+                vec![
+                    ("chat", json!(chat)),
+                    ("via", json!(outcome.detail)),
+                    ("text", json!(clip(&text, 120))),
+                ],
+            );
+        }
+        self.state.compact_retries();
+        sent
+    }
+
+    /// One pass of the loop. Public because `bridge once` and any embedder call it directly.
+    pub fn tick(
+        &mut self,
+        pending: &mut HashMap<String, Pending>,
+        once: bool,
+    ) -> Result<usize, db::DatabaseUnavailable> {
+        let at = now();
+        // Diagnostics run even while disarmed: that is the state you install into.
+        self.maybe_probe();
+        self.maybe_rewind();
+        if self.store.is_some() {
+            self.flush_retries(at);
+        }
+        if !self.options.dry_run && pause_active(&self.pause_file, Some(at)) {
+            // A rehearsal sends nothing, so the arm/disarm switch does not apply to it.
+            if !self.paused_logged {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "paused",
+                    vec![("file", json!(self.pause_file))],
+                );
+                self.paused_logged = true;
+            }
+            self.heartbeat(at);
+            return Ok(0);
+        }
+        self.paused_logged = false;
+        if self.store.is_none() {
+            self.open()?;
+        }
+
+        self.collect(pending, at);
+        if once {
+            // A single poll has no "wait and see if more arrives"; answer what landed.
+            for entry in pending.values_mut() {
+                entry.first_seen = 0.0;
+                entry.last_seen = 0.0;
+            }
+        }
+        let sent = self.due_turns(pending, at);
+        let _ = self.state.save();
+        self.heartbeat(at);
+        Ok(sent)
+    }
+
+    /// Read new rows, sort them into per-thread pending, and handle the ones we will not answer.
+    pub fn collect(&mut self, pending: &mut HashMap<String, Pending>, at: f64) -> usize {
+        let limit = 400;
+        let watermark = self.watermark();
+        let mut rows = match self.store.as_mut() {
+            Some(store) => store.rows_after(watermark, limit),
+            None => return 0,
+        };
+        if rows.is_empty() {
+            self.maybe_reopen();
+            return 0;
+        }
+        // Attachments resolve from chat.db too, and doing it here keeps the per-message loop below
+        // from re-opening the store while holding a borrow of it.
+        let mut resolved: HashMap<i64, Vec<String>> = HashMap::new();
+        if let Some(store) = self.store.as_mut() {
+            for msg in rows.iter_mut().filter(|m| m.has_attachments) {
+                resolved.insert(msg.rowid, store.attachment_paths(msg.rowid));
+            }
+        }
+        for mut msg in rows {
+            self.set_watermark(self.watermark().max(msg.rowid));
+            if msg.is_reaction || msg.system || msg.spam || msg.error != 0 {
+                continue;
+            }
+            if !(msg.item_type == 0 || msg.item_type == 1) {
+                continue;
+            }
+            if msg.from_me {
+                self.note_outbound(&msg);
+                continue;
+            }
+            if msg.text.is_empty() && !msg.has_attachments {
+                continue;
+            }
+            if msg.is_group {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "skipped_group",
+                    vec![
+                        ("chat", json!(msg.chat_guid)),
+                        ("handle", json!(msg.handle)),
+                        ("text", json!(clip(&msg.text, 80))),
+                    ],
+                );
+                continue;
+            }
+            let contact = match self.config.contact_for(&msg.handle, &msg.chat_guid) {
+                Some(contact) => contact.clone(),
+                None => {
+                    self.note_unlisted(&msg);
+                    continue;
+                }
+            };
+            if let Some(paths) = resolved.get(&msg.rowid) {
+                msg.attachments = paths.clone();
+            }
+            let until = if self.paused(&msg.chat_guid, at) {
+                self.state.paused_until(&msg.chat_guid)
+            } else {
+                0.0
+            };
+            log(
+                &self.config.log_dir,
+                "info",
+                "inbound",
+                vec![
+                    ("chat", json!(msg.chat_guid)),
+                    ("rowid", json!(msg.rowid)),
+                    ("handle", json!(msg.handle)),
+                    ("chars", json!(msg.text.chars().count())),
+                    ("already_read", json!(msg.read())),
+                    ("attachments", json!(msg.attachments.len())),
+                ],
+            );
+            let fresh = !pending.contains_key(&msg.chat_guid);
+            let chat_guid = msg.chat_guid.clone();
+            let text = msg.text.clone();
+            let handle = msg.handle.clone();
+            let entry = pending
+                .entry(chat_guid.clone())
+                .or_insert_with(|| Pending::new(&chat_guid, contact.clone(), &handle, at));
+            entry.messages.push(msg);
+            entry.last_seen = at;
+            entry.contact = contact.clone();
+            if until > at {
+                // Held, not dropped. A pause means "stay quiet for a bit", not "lose what arrives
+                // during it": these become the next turn the moment it lifts.
+                if entry.held_until == 0.0 {
+                    self.state.stat("held", 1);
+                    log(
+                        &self.config.log_dir,
+                        "info",
+                        "held",
+                        vec![
+                            ("chat", json!(chat_guid)),
+                            ("until", json!(until)),
+                            ("text", json!(clip(&text, 80))),
+                        ],
+                    );
+                }
+                entry.held_until = entry.held_until.max(until);
+                continue;
+            }
+            if fresh && self.config.ack_immediate {
+                // Acknowledge on the first sight of the thread, not after the batch settles: they
+                // should see the reaction while they are still looking at the thread.
+                self.mark_read(entry);
+                self.react_to(entry, &text);
+            }
+        }
+        let _ = self.state.save();
+        pending.len()
+    }
+
+    pub fn due_turns(&mut self, pending: &mut HashMap<String, Pending>, at: f64) -> usize {
+        // A held thread's messages stay queued and are answered the moment the pause lifts, rather
+        // than being skipped and lost — the hold tracks the live pause, not a deadline.
+        let mut due: Vec<String> = pending
+            .iter()
+            .filter(|(guid, entry)| entry.ready(&self.config, at) && !self.paused(guid, at))
+            .map(|(guid, _)| guid.clone())
+            .collect();
+        due.sort();
+        let mut handled = 0;
+        for guid in due {
+            let gap = at - self.last_turn.get(&guid).copied().unwrap_or(0.0);
+            if gap < self.config.min_seconds_between_turns {
+                continue;
+            }
+            let Some(mut entry) = pending.remove(&guid) else {
+                continue;
+            };
+            self.last_turn.insert(guid.clone(), at);
+            // A bug in one turn must not take the loop down: the next text would go unanswered,
+            // silently, and the operator would only find out from the person who did not get a
+            // reply. A panic is caught, logged, and counted.
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(&mut entry)));
+            match outcome {
+                Ok(Ok(())) => handled += 1,
+                Ok(Err(exc)) => {
+                    self.state.stat("errors", 1);
+                    log(
+                        &self.config.log_dir,
+                        "error",
+                        "turn_failed",
+                        vec![("chat", json!(guid)), ("detail", json!(exc.to_string()))],
+                    );
+                }
+                Err(_) => {
+                    self.state.stat("errors", 1);
+                    log(
+                        &self.config.log_dir,
+                        "error",
+                        "turn_failed",
+                        vec![
+                            ("chat", json!(guid)),
+                            (
+                                "detail",
+                                json!("the turn panicked; the loop is still running"),
+                            ),
+                        ],
+                    );
+                }
+            }
+        }
+        handled
+    }
+
+    /// One turn for one thread: build the prompt, ask, clean, deliver.
+    pub fn handle(&mut self, entry: &mut Pending) -> crate::error::Result<()> {
+        let config = self.config.clone();
+        let cap = config.max_messages_per_turn as usize;
+        let dropped = entry.messages.len().saturating_sub(cap);
+        let messages: Vec<Msg> = entry.messages.iter().take(cap).cloned().collect();
+        if dropped > 0 {
+            log(
+                &config.log_dir,
+                "warn",
+                "batch_truncated",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("answered", json!(messages.len())),
+                    ("dropped", json!(dropped)),
+                ],
+            );
+        }
+        let history = self.history_for(entry);
+        let mut turn = Turn {
+            contact: entry.contact.clone(),
+            chat_guid: entry.chat_guid.clone(),
+            handle: entry.handle.clone(),
+            messages,
+            attachments: Vec::new(),
+            history,
+            reaction: entry.reaction.clone(),
+            reaction_reason: entry.reaction_reason.clone(),
+        };
+        let turn_number = self.state.bump(&entry.chat_guid, "turns");
+        turn.attachments = self.attachments_for(&turn, &entry.contact);
+        if entry.reaction.is_empty() {
+            // Either immediate acknowledgement is off, or the reaction landed before attachments
+            // were resolved and the text alone was ambiguous.
+            self.mark_read(entry);
+            self.react_to(entry, &turn.body());
+            turn.reaction = entry.reaction.clone();
+            turn.reaction_reason = entry.reaction_reason.clone();
+        }
+
+        if !self.options.use_agent {
+            log(
+                &config.log_dir,
+                "info",
+                "agent_skipped",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("text", json!(clip(&turn.body(), 120))),
+                ],
+            );
+            return Ok(());
+        }
+        let prompt = agent::build_prompt(&config, &turn);
+        let began = now();
+        let ticker = self.start_typing(entry);
+        let result = if !self.options.fake_reply.is_empty() {
+            AgentResult::new(self.options.fake_reply.clone(), 0)
+        } else {
+            agent::run_agent(
+                &config,
+                &entry.contact,
+                &prompt,
+                turn_number > 1,
+                None,
+                &*self.harness,
+            )
+        };
+        self.stop_typing(entry, ticker);
+        let reply = agent::clean_reply(&result.text, &config);
+        log(
+            &config.log_dir,
+            if result.ok() { "info" } else { "error" },
+            "agent",
+            vec![
+                ("chat", json!(entry.chat_guid)),
+                ("turn", json!(turn_number)),
+                ("code", json!(result.returncode)),
+                ("seconds", json!(((now() - began) * 10.0).round() / 10.0)),
+                ("chars", json!(reply.chars().count())),
+                ("preview", json!(clip(&reply, 160))),
+                (
+                    "stderr",
+                    json!(if result.ok() {
+                        String::new()
+                    } else {
+                        clip(&result.stderr, 400)
+                    }),
+                ),
+            ],
+        );
+        if !result.ok() {
+            let line = self.failure_line(&result, &entry.contact);
+            self.send_entry(entry, &line);
+            return Ok(());
+        }
+        let folded = reply
+            .trim()
+            .to_uppercase()
+            .trim_end_matches(['.', '!'])
+            .to_string();
+        if reply.trim().is_empty() || folded == config.no_reply_token.to_uppercase() {
+            log(
+                &config.log_dir,
+                "info",
+                "no_reply",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("reason", json!("agent said NO_REPLY")),
+                ],
+            );
+            return Ok(());
+        }
+        self.send_entry(entry, &reply);
+        Ok(())
+    }
+
+    // -- sending -----------------------------------------------------------
+
+    fn start_typing(&self, _entry: &Pending) -> Option<Ticker> {
+        if self.options.dry_run || !self.config.typing_indicator {
+            return None;
+        }
+        Some(Ticker::start(
+            Arc::clone(&self.delivery),
+            self.config.typing_interval,
+            2,
+        ))
+    }
+
+    /// The typing indicator for the length of this turn, or nothing at all.
+    ///
+    /// Two switches, because they cost different things. `typing_placeholder` sends a real message
+    /// and needs no permission; `typing_indicator` drives Messages' own three-dot bubble by pulsing
+    /// the composer, which needs Accessibility and steals the keyboard focus for a moment each
+    /// pulse. The real one wins when both are set, since the placeholder would then be a redundant
+    /// text.
+    fn stop_typing(&mut self, entry: &Pending, ticker: Option<Ticker>) {
+        let Some(ticker) = ticker else {
+            if !self.options.dry_run
+                && !self.config.typing_placeholder.is_empty()
+                && !self.config.typing_indicator
+            {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "typing_placeholder",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("text", json!(self.config.typing_placeholder.clone())),
+                    ],
+                );
+                let placeholder = self.config.typing_placeholder.clone();
+                self.send_entry(entry, &placeholder);
+            }
+            return;
+        };
+        let report = ticker.stop();
+        log(
+            &self.config.log_dir,
+            if report.pulses > 0 { "info" } else { "warn" },
+            "typing_indicator",
+            vec![
+                ("chat", json!(entry.chat_guid)),
+                ("pulses", json!(report.pulses)),
+                ("detail", json!(report.reason)),
+            ],
+        );
+    }
+
+    fn send_entry(&mut self, entry: &Pending, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.state.replies_last_hour(&entry.chat_guid)
+            >= self.config.max_replies_per_hour as usize
+        {
+            log(
+                &self.config.log_dir,
+                "warn",
+                "rate_limited",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("text", json!(clip(text, 120))),
+                ],
+            );
+            return;
+        }
+        let parts = agent::split_messages(text, &self.config.split_token);
+        if self.options.dry_run {
+            for part in &parts {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "would_send",
+                    vec![("chat", json!(entry.chat_guid)), ("text", json!(part))],
+                );
+            }
+            return;
+        }
+        for part in parts {
+            let outcome = self
+                .delivery
+                .send_text(&entry.chat_guid, &part, &entry.handle, 60.0);
+            if !outcome.ok {
+                self.state.stat("errors", 1);
+                log(
+                    &self.config.log_dir,
+                    "error",
+                    "send_failed",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("detail", json!(outcome.detail)),
+                        ("text", json!(clip(&part, 120))),
+                    ],
+                );
+                self.state
+                    .queue_retry(&entry.chat_guid, &part, &entry.handle, &outcome.detail);
+                return;
+            }
+            self.state.note_send(&entry.chat_guid, &part);
+            self.state.record_reply(&entry.chat_guid);
+            self.state.stat("replies", 1);
+            log(
+                &self.config.log_dir,
+                "info",
+                "sent",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("via", json!(outcome.detail)),
+                    ("text", json!(part)),
+                ],
+            );
+        }
+        let _ = self.state.save();
+    }
+
+    /// Apply a rewind request written by `bridge rewind`.
+    ///
+    /// Needed because a pause used to drop what arrived during it: the watermark had already moved
+    /// past those rows, so the answers were lost rather than delayed. Same request-file pattern as
+    /// the probe, since only the daemon can read chat.db.
+    pub fn maybe_rewind(&mut self) {
+        let path = Path::new(&self.config.state_dir).join("REWIND");
+        if !path.exists() {
+            return;
+        }
+        let spec: Value = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or(Value::Object(Default::default()));
+        let _ = std::fs::remove_file(&path);
+        let latest = self.latest_rowid();
+        // Row 0 is a legitimate target ("from the beginning"), so absence is tested, not truth.
+        let (wanted, target) = match spec.get("to").and_then(Value::as_i64) {
+            // "from this rowid onward" has to include that row, and polling reads rows strictly
+            // greater than the watermark, so the watermark goes one below it. `--rows` counts back
+            // from latest and needs no such adjustment, which is why the two forms differ by one.
+            Some(value) => (value, (value - 1).max(0)),
+            None => {
+                let rows = spec.get("rows").and_then(Value::as_i64).unwrap_or(0);
+                let target = (latest - rows).max(0);
+                (target, target)
+            }
+        };
+        let before = self.watermark();
+        if target >= before {
+            log(
+                &self.config.log_dir,
+                "info",
+                "rewind_ignored",
+                vec![("requested", json!(wanted)), ("watermark", json!(before))],
+            );
+            return;
+        }
+        self.set_watermark(target);
+        let _ = self.state.save();
+        log(
+            &self.config.log_dir,
+            "info",
+            "rewound",
+            vec![
+                ("frm", json!(before)),
+                ("to", json!(wanted)),
+                ("latest", json!(latest)),
+            ],
+        );
+    }
+
+    /// Bring the thread forward so Messages records the read and sends the receipt.
+    ///
+    /// There is no supported way to mark a message read from outside, and writing `date_read` into
+    /// Apple's store risks the sync that keeps it, so this opens the conversation the way a person
+    /// would. Messages' own unread bookkeeping does the rest, and the next poll shows whether
+    /// `date_read` actually flipped.
+    pub fn mark_read(&mut self, entry: &mut Pending) {
+        if entry.read_marked || !self.config.ack_mark_read {
+            return;
+        }
+        entry.read_marked = true;
+        if entry.messages.last().map(Msg::read).unwrap_or(false) {
+            return;
+        }
+        if self.options.dry_run {
+            log(
+                &self.config.log_dir,
+                "info",
+                "would_mark_read",
+                vec![("chat", json!(entry.chat_guid))],
+            );
+            return;
+        }
+        let outcome = self
+            .delivery
+            .open_thread(&entry.chat_guid, &entry.handle, 20.0);
+        entry.thread_opened = outcome.ok;
+        log(
+            &self.config.log_dir,
+            if outcome.ok { "info" } else { "warn" },
+            "mark_read",
+            vec![
+                ("ok", json!(outcome.ok)),
+                ("chat", json!(entry.chat_guid)),
+                ("detail", json!(outcome.detail)),
+            ],
+        );
+    }
+
+    /// Which tapback, and why. The model decides when asked; the regex read is the fallback.
+    ///
+    /// Asked before the task rather than after it: a reaction that lands at the same moment as the
+    /// reply acknowledges nothing. That is why this is its own one-word harness call and not part
+    /// of the turn that does the work.
+    pub fn choose_reaction(&self, entry: &Pending, text: &str) -> (String, String) {
+        let attachments: Vec<String> = entry
+            .messages
+            .iter()
+            .flat_map(|msg| msg.attachments.iter().cloned())
+            .collect();
+        if self.config.ack_method == "model" && !self.options.dry_run {
+            let (chosen, why) = agent::pick_reaction(&self.config, text, &*self.harness);
+            if let Some(chosen) = chosen {
+                return (chosen, why);
+            }
+            log(
+                &self.config.log_dir,
+                "info",
+                "ack_pick_fallback",
+                vec![("chat", json!(entry.chat_guid)), ("detail", json!(why))],
+            );
+        } else if self.config.ack_method == "model" {
+            log(
+                &self.config.log_dir,
+                "info",
+                "ack_pick_skipped",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("detail", json!("dry run")),
+                ],
+            );
+        }
+        react::pick(
+            text,
+            &self.config.ack_rules,
+            &self.config.ack_default,
+            &attachments,
+        )
+    }
+
+    /// Put the tapback on this thread, once. `text` is what the reaction is chosen from.
+    pub fn react_to(&mut self, entry: &mut Pending, text: &str) {
+        if !entry.reaction.is_empty()
+            || !self.config.ack_enabled
+            || self.config.ack_method == "none"
+        {
+            return;
+        }
+        let (tapback, reason) = self.choose_reaction(entry, text);
+        entry.reaction = tapback.clone();
+        entry.reaction_reason = reason.clone();
+        if self.options.dry_run {
+            log(
+                &self.config.log_dir,
+                "info",
+                "would_react",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("tapback", json!(tapback)),
+                    ("why", json!(reason)),
+                ],
+            );
+            return;
+        }
+        if self.config.ack_method == "text" {
+            let emoji = crate::config::tapback_emoji(&tapback).to_string();
+            let outcome = self
+                .delivery
+                .send_text(&entry.chat_guid, &emoji, &entry.handle, 60.0);
+            if outcome.ok {
+                self.state.note_send(&entry.chat_guid, &emoji);
+            }
+            log(
+                &self.config.log_dir,
+                if outcome.ok { "info" } else { "warn" },
+                "ack_text",
+                vec![
+                    ("ok", json!(outcome.ok)),
+                    ("tapback", json!(tapback)),
+                    ("why", json!(reason)),
+                    ("detail", json!(outcome.detail)),
+                ],
+            );
+            return;
+        }
+        // mark_read already brought the thread forward, so do not raise it a second time.
+        let open_first = !entry.thread_opened;
+        let outcome = self.delivery.react(
+            &entry.chat_guid,
+            &tapback,
+            text,
+            open_first,
+            &entry.handle,
+            25.0,
+        );
+        if outcome.ok {
+            self.state.stat("reactions", 1);
+        }
+        log(
+            &self.config.log_dir,
+            if outcome.ok { "info" } else { "warn" },
+            "ack_tapback",
+            vec![
+                ("ok", json!(outcome.ok)),
+                ("tapback", json!(tapback)),
+                ("why", json!(reason)),
+                ("chat", json!(entry.chat_guid)),
+                ("detail", json!(outcome.detail)),
+            ],
+        );
+        if !outcome.ok && !self.config.ack_fallback_text.is_empty() {
+            let fallback = self.config.ack_fallback_text.clone();
+            let sent = self
+                .delivery
+                .send_text(&entry.chat_guid, &fallback, &entry.handle, 60.0);
+            if sent.ok {
+                self.state.note_send(&entry.chat_guid, &fallback);
+            }
+            log(
+                &self.config.log_dir,
+                if sent.ok { "info" } else { "warn" },
+                "ack_fallback",
+                vec![("ok", json!(sent.ok)), ("detail", json!(sent.detail))],
+            );
+        }
+    }
+
+    /// What to say when the harness itself broke. The operator gets the real reason; everybody
+    /// else gets the polite line, because "harness error 137: out of memory" is not their problem
+    /// and reads like a fault in the person texting them.
+    fn failure_line(&self, result: &AgentResult, contact: &Contact) -> String {
+        if contact.tier != "operator" {
+            return self.config.failure_text.clone();
+        }
+        if result.timed_out {
+            return "That one ran out of time. Ask again and I'll break it up.".to_string();
+        }
+        if result.returncode == 127 {
+            return "Harness is not on PATH on this Mac, so I can't think. Check agent.binary in config.json.".to_string();
+        }
+        let tail = result
+            .stderr
+            .lines()
+            .last()
+            .map(|line| clip(line, 120))
+            .unwrap_or_else(|| "no detail".to_string());
+        format!("Harness error {}: {}", result.returncode, tail)
+    }
+
+    // -- bookkeeping -------------------------------------------------------
+
+    /// A text we did not send means someone picked the thread up by hand. Back off.
+    fn note_outbound(&mut self, msg: &Msg) {
+        if self.options.dry_run || msg.chat_guid.is_empty() {
+            return;
+        }
+        let contact = self
+            .config
+            .contact_for(&msg.handle, &msg.chat_guid)
+            .cloned();
+        if let Some(contact) = &contact {
+            if contact.tier == "operator" && !self.config.pause_operator_thread {
+                // You cannot take over a conversation with yourself: an outbound message in the
+                // operator's own thread is just another device of yours, and inbound texts from it
+                // are the requests. Pausing here once swallowed two real messages.
+                return;
+            }
+        }
+        if self
+            .state
+            .is_our_send(&msg.chat_guid, &msg.text, msg.date, 150.0)
+        {
+            return;
+        }
+        if msg.text.is_empty() && msg.attachments.is_empty() {
+            return;
+        }
+        if self.state.paused_until(&msg.chat_guid) > now() {
+            return;
+        }
+        let seconds = self.config.takeover_pause_seconds;
+        self.state.pause(
+            &msg.chat_guid,
+            seconds,
+            "outbound text not sent by the bridge",
+        );
+        let _ = self.state.save();
+        log(
+            &self.config.log_dir,
+            "info",
+            "handoff",
+            vec![
+                ("chat", json!(msg.chat_guid)),
+                ("text", json!(clip(&msg.text, 80))),
+                ("pause_seconds", json!(seconds)),
+            ],
+        );
+    }
+
+    /// Somebody who is not on the allowlist texted. Log it, and tell the operator once an hour.
+    fn note_unlisted(&mut self, msg: &Msg) {
+        self.state.stat("ignored", 1);
+        let key = if msg.handle.is_empty() {
+            msg.chat_guid.clone()
+        } else {
+            msg.handle.clone()
+        };
+        let last = self.state.last_notice(&key);
+        log(
+            &self.config.log_dir,
+            "info",
+            "unlisted",
+            vec![
+                ("handle", json!(msg.handle)),
+                ("chat", json!(msg.chat_guid)),
+                ("text", json!(clip(&msg.text, 80))),
+            ],
+        );
+        if !self.config.notify_unlisted {
+            return;
+        }
+        if last > 0.0 && now() - last < self.config.unlisted_notice_seconds {
+            return;
+        }
+        self.state.mark_notice(&key);
+        let who = if msg.handle.is_empty() {
+            msg.chat_guid.as_str()
+        } else {
+            &msg.handle
+        };
+        let preview: String = msg
+            .text
+            .chars()
+            .take(90)
+            .collect::<String>()
+            .replace('\n', " ");
+        let note = format!(
+            "{who} texted: “{}” — not on the allowlist, so I did not reply. Add them to \
+             config.json if you want me to.",
+            if preview.is_empty() {
+                "attachment"
+            } else {
+                &preview
+            }
+        );
+        let targets = self.operator_targets();
+        for (guid, operator_handle) in targets {
+            if self.options.dry_run {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "would_notify_operator",
+                    vec![
+                        ("text", json!(note.clone())),
+                        (
+                            "chat",
+                            json!(if guid.is_empty() {
+                                operator_handle.clone()
+                            } else {
+                                guid
+                            }),
+                        ),
+                    ],
+                );
+                continue;
+            }
+            let outcome = self
+                .delivery
+                .send_text(&guid, &note, &operator_handle, 60.0);
+            if outcome.ok {
+                let key = if guid.is_empty() {
+                    &operator_handle
+                } else {
+                    &guid
+                };
+                self.state.note_send(key, &note);
+                self.state.stat("replies", 1);
+            }
+            log(
+                &self.config.log_dir,
+                if outcome.ok { "info" } else { "warn" },
+                "operator_notice",
+                vec![
+                    ("ok", json!(outcome.ok)),
+                    ("detail", json!(outcome.detail)),
+                    (
+                        "chat",
+                        json!(if guid.is_empty() {
+                            operator_handle
+                        } else {
+                            guid
+                        }),
+                    ),
+                ],
+            );
+        }
+        let _ = self.state.save();
+    }
+
+    /// `[(chat guid, handle)]` for the operator's own thread: where notices and handoffs go.
+    pub fn operator_targets(&self) -> Vec<(String, String)> {
+        let contact = self.config.operator_contact();
+        let handles: Vec<String> = match contact {
+            Some(contact) => contact.handles.clone(),
+            None if !self.config.operator_chat.is_empty() => {
+                vec![self.config.operator_chat.clone()]
+            }
+            None => Vec::new(),
+        };
+        handles
+            .into_iter()
+            .map(|handle| {
+                let guid = self
+                    .store
+                    .as_ref()
+                    .and_then(|store| store.find_direct_chat(&handle))
+                    .unwrap_or_default();
+                (guid, handle)
+            })
+            .collect()
+    }
+
+    fn history_for(&self, entry: &Pending) -> Vec<Msg> {
+        if self
+            .state
+            .thread_value(&entry.chat_guid, "turns")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0)
+            > 1
+            || self.config.history_lookback <= 0
+        {
+            return Vec::new();
+        }
+        let floor = entry
+            .messages
+            .iter()
+            .map(|msg| msg.rowid)
+            .min()
+            .unwrap_or(0);
+        let store = match self.store.as_ref() {
+            Some(store) => store,
+            None => return Vec::new(),
+        };
+        let keep = store
+            .history(
+                &entry.chat_guid,
+                floor,
+                self.config.history_lookback + entry.messages.len() as i64,
+            )
+            .into_iter()
+            .filter(|msg| !msg.text.is_empty() || !msg.attachments.is_empty())
+            .collect();
+        let mut keep: Vec<Msg> = keep;
+        keep.truncate(self.config.history_lookback as usize);
+        keep
+    }
+
+    fn attachments_for(&self, turn: &Turn, contact: &Contact) -> Vec<(String, Option<String>)> {
+        let raw: Vec<String> = turn
+            .messages
+            .iter()
+            .flat_map(|msg| msg.attachments.iter().cloned())
+            .collect();
+        if raw.is_empty() {
+            return Vec::new();
+        }
+        let dest = Path::new(&agent::work_dir(&self.config, contact))
+            .join(".media")
+            .to_string_lossy()
+            .into_owned();
+        let prepared = media::prepare(&raw, &dest, self.config.max_attachment_bytes);
+        log(
+            &self.config.log_dir,
+            "info",
+            "attachments",
+            vec![
+                ("chat", json!(turn.chat_guid)),
+                ("count", json!(prepared.len())),
+            ],
+        );
+        prepared
+    }
+
+    fn maybe_reopen(&mut self) {
+        if now() < self.reopen_allowed_at {
+            return;
+        }
+        self.reopen_allowed_at = now() + 120.0;
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.reopen();
+        }
+    }
+
+    pub fn paused(&mut self, chat_guid: &str, at: f64) -> bool {
+        self.state.paused_until(chat_guid) > at
+    }
+
+    pub fn status(&self) -> Value {
+        json!({
+            "pid": std::process::id(),
+            "watermark": self.watermark(),
+            "latest": self.store.as_ref().map(ChatStore::latest_rowid),
+            "db_access": self.state.data.db_access,
+            "pending_retries": self.state.pending_retries(),
+            "stats": self.state.stats(),
+            "threads": self.state.data.threads,
+        })
+    }
+}
+
+/// The spec the CLI writes for `bridge probe`, kept here so both sides agree on the field names.
+pub fn probe_spec(kind: &str, chat: &str, handle: &str, text: &str, menu: &str) -> ProbeSpec {
+    ProbeSpec {
+        kind: kind.to_string(),
+        chat: chat.to_string(),
+        handle: handle.to_string(),
+        text: text.to_string(),
+        menu: menu.to_string(),
+        queued: now(),
+    }
+}
+
+/// Re-exported so a caller can name the error the store returns without importing `db`.
+pub type DbError = db::DatabaseUnavailable;

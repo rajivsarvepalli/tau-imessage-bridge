@@ -1,0 +1,1141 @@
+//! Command line for the iMessage bridge.
+//!
+//! ```text
+//! bridge run              watch and answer (what the LaunchAgent runs)
+//! bridge once             one poll, then exit
+//! bridge dry-run          everything except sending, on whatever is unread
+//! bridge doctor [-x]      permissions and config; -x also probes Messages
+//! bridge chats            recent 1:1 threads, to fill in the allowlist
+//! bridge status | logs    what it has been doing
+//! bridge ask "<text>"     run one turn through the harness without iMessage
+//! bridge send / react     manual outbound, for testing the plumbing
+//! bridge pause | resume   stop or allow answering, without stopping the daemon
+//! bridge probe            queue a permission check for the daemon to run
+//! bridge rewind           make the daemon re-read what it passed by
+//! bridge grant            raise the dialogs a background job cannot show
+//! bridge where            paths this install uses, for scripts and bug reports
+//! ```
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use chrono::{Local, TimeZone};
+use clap::{Args, Parser, Subcommand};
+use serde_json::{Value, json};
+
+use crate::agent::{self, Harness, Subprocess, Turn};
+use crate::config::{Config, TAPBACKS};
+use crate::daemon::{Bridge, Options};
+use crate::db::{self, ChatStore, Msg};
+use crate::logging::clip;
+use crate::{doctor, grant, logging, probe, send, state};
+
+/// Process exit codes. Each one is a different thing to fix, which is why they are not all 1.
+pub const EXIT_CONFIG: i32 = 2;
+pub const EXIT_ALREADY_RUNNING: i32 = 3;
+pub const EXIT_DATABASE: i32 = 4;
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "bridge",
+    about = "Answer iMessage texts with a local agent CLI (Tau by default).",
+    version = crate::version()
+)]
+pub struct Cli {
+    /// Path to config.json. Also $IBRIDGE_CONFIG.
+    #[arg(short = 'c', long = "config", global = true)]
+    pub config: Option<String>,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct TurnFlags {
+    /// Acknowledge and log, but do not call the harness.
+    #[arg(long = "no-agent")]
+    pub no_agent: bool,
+    /// Send this text instead of asking the harness.
+    #[arg(long = "reply", default_value = "")]
+    pub reply: String,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Poll for messages and answer them.
+    Run(TurnFlags),
+    /// Poll once, then exit.
+    Once(TurnFlags),
+    /// Like `once`, but nothing leaves this Mac.
+    DryRun {
+        #[command(flatten)]
+        flags: TurnFlags,
+        /// Rehearse the last N messages instead of what is unread.
+        #[arg(long = "replay", default_value_t = 0)]
+        replay: i64,
+    },
+    /// Check config and permissions.
+    Doctor {
+        /// Also probe Messages with an AppleEvent.
+        #[arg(short = 'x', long = "deep")]
+        deep: bool,
+        /// Print what to click in System Settings.
+        #[arg(long = "permissions")]
+        permissions: bool,
+    },
+    /// Recent one-to-one threads.
+    Chats {
+        #[arg(short = 'n', long = "limit", default_value_t = 15)]
+        limit: usize,
+        #[arg(long = "days", default_value_t = 30)]
+        days: i64,
+    },
+    /// Watermark, stats and thread state.
+    Status {
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Last lines of the bridge log.
+    Logs {
+        #[arg(short = 'n', long = "lines", default_value_t = 25)]
+        lines: usize,
+        /// Only lines containing this.
+        #[arg(long = "grep", default_value = "")]
+        grep: String,
+    },
+    /// One turn through the harness, no iMessage involved.
+    Ask {
+        text: String,
+        /// Handle or name of the contact to answer as.
+        #[arg(long = "contact", default_value = "")]
+        contact: String,
+        /// Start a new session instead of continuing.
+        #[arg(long = "fresh")]
+        fresh: bool,
+        /// Print the prompt that was built.
+        #[arg(long = "show-prompt")]
+        show_prompt: bool,
+    },
+    /// Send a text (plumbing test).
+    Send {
+        /// Chat guid, or a handle.
+        target: String,
+        /// The message.
+        text: Vec<String>,
+        /// Chat guid to use when target is a handle.
+        #[arg(long = "chat", default_value = "")]
+        chat: String,
+    },
+    /// Put a tapback on a message.
+    React {
+        /// Chat guid.
+        target: String,
+        #[arg(value_parser = clap::builder::PossibleValuesParser::new(TAPBACKS))]
+        tapback: Option<String>,
+        /// React to the newest bubble containing this.
+        #[arg(long = "match", default_value = "")]
+        match_text: String,
+        /// Show the helper's view of the open thread.
+        #[arg(long = "list")]
+        list: bool,
+    },
+    /// Stop answering, keep the daemon up.
+    Pause(ThreadFlags2),
+    /// Allow answering again.
+    Resume(ThreadFlags2),
+    /// Queue a permission check for the daemon to run.
+    /// Queue a permission check for the daemon to run.
+    Probe(ProbeOptions),
+    /// Make the daemon re-read what it passed by.
+    Rewind {
+        /// Re-read the last N rows of chat.db.
+        #[arg(long = "rows")]
+        rows: Option<i64>,
+        /// Re-read from this message rowid onward.
+        #[arg(long = "to")]
+        to: Option<i64>,
+        /// Required when rewinding more than 20 rows.
+        #[arg(long = "yes")]
+        yes: bool,
+    },
+    /// Raise the permission dialogs this job cannot show on its own.
+    Grant {
+        /// Just open that Settings pane.
+        #[arg(long = "pane", value_parser = ["", "read", "automation", "accessibility"], default_value = "")]
+        pane: String,
+    },
+    /// Paths the bridge uses, for scripts and bug reports.
+    Where,
+    /// Print the app bundle's code identity, the way install.sh wants it.
+    Identity {
+        /// Path to the .app. Defaults to the one in config.json.
+        app: Option<String>,
+    },
+}
+
+/// Everything `bridge probe` can be asked to exercise.
+#[derive(Debug, Args, Default, Clone)]
+pub struct ProbeOptions {
+    /// Thread to exercise (default: the operator's).
+    #[arg(long = "chat", default_value = "")]
+    pub chat: String,
+    /// Also try a tapback.
+    #[arg(long = "react")]
+    pub react: bool,
+    /// Press the newest bubble and dump what Accessibility sees to logs/ax-dump.txt.
+    #[arg(long = "tree")]
+    pub tree: bool,
+    /// With the dump: open these menu items in order, printing each step.
+    #[arg(long = "drill", default_value = "")]
+    pub drill: String,
+    /// Pulse the composer, which is how Messages' typing indicator gets raised.
+    #[arg(long = "typing")]
+    pub typing: bool,
+    /// Also send this text to that thread.
+    #[arg(long = "send", default_value = "")]
+    pub send_text: String,
+    /// Read, open, react and send a test text.
+    #[arg(long = "all")]
+    pub all: bool,
+}
+
+#[derive(Debug, Args, Default, Clone)]
+pub struct ThreadFlags2 {
+    /// Resume automatically after this many seconds.
+    #[arg(long = "seconds", default_value_t = 0.0)]
+    seconds: f64,
+    /// Just this thread.
+    #[arg(long = "chat", default_value = "")]
+    chat: String,
+}
+
+/// Run the CLI. Returns the process exit code.
+pub fn run(cli: Cli) -> i32 {
+    let config = match Config::load(cli.config.as_deref()) {
+        Ok(config) => config,
+        Err(exc) => {
+            eprintln!("config: {exc}");
+            return EXIT_CONFIG;
+        }
+    };
+    crate::config::apply_env_file(&config.env_file());
+    // The bundle's launcher passes no subcommand at all, and what it wants is the daemon.
+    let command = cli.command.unwrap_or(Command::Run(TurnFlags::default()));
+    let harness: Box<dyn Harness> = Box::new(Subprocess);
+
+    match dispatch(config, command, &*harness) {
+        Ok(code) => code,
+        Err(Error::AlreadyRunning(text)) => {
+            eprintln!("{text}");
+            EXIT_ALREADY_RUNNING
+        }
+        Err(Error::Database(text)) => {
+            eprintln!("{text}");
+            EXIT_DATABASE
+        }
+        Err(Error::Other(text)) => {
+            eprintln!("{text}");
+            1
+        }
+    }
+}
+
+/// The three failures worth distinguishing from "the command said no".
+pub enum Error {
+    AlreadyRunning(String),
+    Database(String),
+    Other(String),
+}
+
+impl From<crate::error::Error> for Error {
+    fn from(exc: crate::error::Error) -> Error {
+        match exc {
+            crate::error::Error::Database(text) => Error::Database(text),
+            other => Error::Other(other.to_string()),
+        }
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(exc: std::io::Error) -> Error {
+        Error::Other(exc.to_string())
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(exc: serde_json::Error) -> Error {
+        Error::Other(exc.to_string())
+    }
+}
+
+impl From<db::DatabaseUnavailable> for Error {
+    fn from(exc: db::DatabaseUnavailable) -> Error {
+        Error::Database(exc.to_string())
+    }
+}
+
+impl From<state::AlreadyRunning> for Error {
+    fn from(exc: state::AlreadyRunning) -> Error {
+        Error::AlreadyRunning(exc.to_string())
+    }
+}
+
+fn dispatch(config: Config, command: Command, harness: &dyn Harness) -> Result<i32, Error> {
+    match command {
+        Command::Run(flags) => cmd_run(config, flags),
+        Command::Once(flags) => cmd_once(config, flags),
+        Command::DryRun { flags, replay } => cmd_dry_run(config, flags, replay),
+        Command::Doctor { deep, permissions } => cmd_doctor(config, deep, permissions),
+        Command::Chats { limit, days } => cmd_chats(config, limit, days),
+        Command::Status { json } => cmd_status(config, json),
+        Command::Logs { lines, grep } => cmd_logs(config, lines, grep),
+        Command::Ask {
+            text,
+            contact,
+            fresh,
+            show_prompt,
+        } => cmd_ask(config, text, contact, fresh, show_prompt, harness),
+        Command::Send { target, text, chat } => cmd_send(config, target, text, chat),
+        Command::React {
+            target,
+            tapback,
+            match_text,
+            list,
+        } => cmd_react(config, target, tapback, match_text, list),
+        Command::Pause(flags) => cmd_pause(config, flags, false),
+        Command::Resume(flags) => cmd_pause(config, flags, true),
+        Command::Probe(options) => cmd_probe(config, options),
+        Command::Rewind { rows, to, yes } => cmd_rewind(config, rows, to, yes),
+        Command::Grant { pane } => cmd_grant(config, pane),
+        Command::Where => cmd_where(config),
+        Command::Identity { app } => cmd_identity(config, app),
+    }
+}
+
+// -- polling --------------------------------------------------------------
+
+fn cmd_run(config: Config, flags: TurnFlags) -> Result<i32, Error> {
+    let _lock = lock(&config, false)?;
+    let mut bridge = bridge(&config, &flags, false);
+    if let Err(exc) = bridge.open() {
+        // No Full Disk Access yet, or Messages is rotating the file. The loop retries and logs,
+        // so stay alive: a crash loop under launchd tells you nothing.
+        logging::log(
+            &config.log_dir,
+            "error",
+            "db_unavailable",
+            vec![("detail", json!(exc.to_string()))],
+        );
+    }
+    bridge.run_forever();
+    Ok(0)
+}
+
+fn cmd_once(config: Config, flags: TurnFlags) -> Result<i32, Error> {
+    let _lock = lock(&config, false)?;
+    let mut bridge = bridge(&config, &flags, false);
+    bridge.open()?;
+    let sent = bridge.tick(&mut Default::default(), true)?;
+    logging::log(
+        &config.log_dir,
+        "info",
+        "once",
+        vec![
+            ("turns", json!(sent)),
+            ("watermark", json!(bridge.watermark())),
+        ],
+    );
+    println!("{} turn(s) handled, watermark {}", sent, bridge.watermark());
+    Ok(0)
+}
+
+fn cmd_dry_run(config: Config, flags: TurnFlags, replay: i64) -> Result<i32, Error> {
+    let mut rehearsal_state = state::State::open(&state_path(&config, true), true);
+    if replay > 0 {
+        let store = ChatStore::open(&config.db_path)?;
+        let start = (store.latest_rowid() - replay).max(0);
+        drop(store);
+        rehearsal_state.set_global_watermark(start);
+        rehearsal_state.save()?;
+    } else {
+        rehearsal_state.data.seeded = false;
+        rehearsal_state.set_global_watermark(0);
+        rehearsal_state.save()?;
+    }
+    let _lock = lock(&config, true)?;
+    let mut bridge = bridge(&config, &flags, true);
+    bridge.open()?;
+    if replay > 0 {
+        let latest = bridge.latest_rowid();
+        bridge.set_watermark((latest - replay).max(0));
+    }
+    let sent = bridge.tick(&mut Default::default(), true)?;
+    println!("\n{sent} turn(s) rehearsed; nothing left this Mac.");
+    println!(
+        "log: {}",
+        Path::new(&config.log_dir).join("bridge.jsonl").display()
+    );
+    Ok(0)
+}
+
+// -- inspection -----------------------------------------------------------
+
+fn cmd_doctor(config: Config, deep: bool, permissions: bool) -> Result<i32, Error> {
+    if permissions {
+        for (title, where_, why) in doctor::permission_recipe(&config.identifier) {
+            println!("{title}\n  System Settings > {where_}\n  {why}\n");
+        }
+        return Ok(0);
+    }
+    let messenger = send::Messenger::from_config(&config);
+    let checks = doctor::run(&config, &messenger, &Subprocess, deep);
+    println!("{}", doctor::render(&checks));
+    Ok(if doctor::all_passed(&checks) { 0 } else { 1 })
+}
+
+fn cmd_chats(config: Config, limit: usize, days: i64) -> Result<i32, Error> {
+    let store = ChatStore::open(&config.db_path)?;
+    let rows = store.chats(limit, days);
+    drop(store);
+    if rows.is_empty() {
+        println!("(no recent 1:1 threads)");
+        return Ok(0);
+    }
+    println!(
+        "{:<22} {:<18} {:<17} chat guid",
+        "identifier", "name", "last"
+    );
+    for row in rows {
+        println!(
+            "{:<22} {:<18} {:<17} {}",
+            clip(&row.identifier, 22),
+            clip(
+                &if row.name.is_empty() {
+                    "-".to_string()
+                } else {
+                    row.name.clone()
+                },
+                18
+            ),
+            row.last,
+            row.guid
+        );
+    }
+    println!("\nPut an identifier in config.json contacts[].handles to allowlist that thread.");
+    Ok(0)
+}
+
+fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
+    let state = state::State::open(&state_path(&config, false), false);
+    let pid = running(&config);
+    let paused = state::pause_active(
+        &Path::new(&config.state_dir).join("PAUSE").to_string_lossy(),
+        None,
+    );
+    let contacts: Vec<Value> = config
+        .contacts
+        .iter()
+        .map(|contact| {
+            json!({
+                "name": contact.name,
+                "handles": contact.handles,
+                "tier": contact.tier,
+                "enabled": contact.enabled,
+            })
+        })
+        .collect();
+    let replies_last_hour: serde_json::Map<String, Value> = state
+        .data
+        .reply_times
+        .keys()
+        .map(|guid| (guid.clone(), json!(state.replies_last_hour(guid))))
+        .collect();
+    let payload = json!({
+        "config": config.path,
+        "daemon_pid": pid,
+        "paused": paused,
+        "db_access": state.data.db_access,
+        "watermark": state.global_watermark(),
+        "contacts": contacts,
+        "stats": state.stats(),
+        "pending_retries": state.pending_retries(),
+        "threads": state.data.threads,
+        "replies_last_hour": replies_last_hour,
+    });
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&sort_value(&payload)).unwrap_or_default()
+        );
+        return Ok(0);
+    }
+    println!(
+        "daemon:       {}",
+        match pid {
+            Some(pid) => format!("pid {pid}"),
+            None => "not running".to_string(),
+        }
+    );
+    match &state.data.db_access {
+        Some(access) => {
+            let when = format_time(access.get("at").and_then(Value::as_f64).unwrap_or(0.0));
+            let ok = access.get("ok").and_then(Value::as_bool).unwrap_or(false);
+            let verdict = if ok {
+                "chat.db readable"
+            } else {
+                "chat.db BLOCKED"
+            };
+            let extra = if ok {
+                String::new()
+            } else {
+                format!(
+                    " — {}",
+                    clip(
+                        access
+                            .get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                        80
+                    )
+                )
+            };
+            println!("daemon sees:    {verdict} ({when}){extra}");
+        }
+        None => println!("daemon sees:    unknown, it has not polled yet"),
+    }
+    if let Some(steps) = state
+        .data
+        .last_probe
+        .as_ref()
+        .and_then(|probe| probe.get("steps"))
+        .and_then(Value::as_array)
+    {
+        if !steps.is_empty() {
+            let at = state
+                .data
+                .last_probe
+                .as_ref()
+                .and_then(|p| p.get("at"))
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let kind = state
+                .data
+                .last_probe
+                .as_ref()
+                .and_then(|p| p.get("kind"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            let passed = steps
+                .iter()
+                .filter(|s| s.get("ok").and_then(Value::as_bool).unwrap_or(false))
+                .count();
+            println!(
+                "last probe:     {kind} at {}, {}/{} passed",
+                format_time(at),
+                passed,
+                steps.len()
+            );
+            for step in steps
+                .iter()
+                .filter(|s| !s.get("ok").and_then(Value::as_bool).unwrap_or(false))
+            {
+                println!(
+                    "                {:<14} {}",
+                    format!(
+                        "{}:",
+                        step.get("step").and_then(Value::as_str).unwrap_or("?")
+                    ),
+                    step.get("detail").and_then(Value::as_str).unwrap_or("")
+                );
+            }
+        }
+    }
+    println!("paused:       {}", if paused { "yes" } else { "no" });
+    println!("watermark:    {}", state.global_watermark());
+    println!(
+        "stats:        {}",
+        serde_json::to_string(&state.stats()).unwrap_or_default()
+    );
+    let pending = state.pending_retries();
+    if pending > 0 {
+        println!(
+            "waiting to send: {} reply/ies (delivery failed; retried automatically for 12h, up to 40 attempts)",
+            pending
+        );
+    }
+    for contact in &config.contacts {
+        let flag = if contact.enabled { "" } else { "  (disabled)" };
+        println!(
+            "contact:      {:<20} {:<16} {}{}",
+            clip(&contact.name, 20),
+            clip(&contact.handles.join(","), 16),
+            contact.tier,
+            flag
+        );
+    }
+    let threads: BTreeMap<String, Value> = state
+        .data
+        .threads
+        .iter()
+        .map(|(guid, entry)| (guid.clone(), entry.clone()))
+        .collect();
+    for (guid, entry) in threads {
+        let pause = entry
+            .get("paused_until")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let note = if pause > crate::paths::now() {
+            format!("paused {:.0}m left", (pause - crate::paths::now()) / 60.0)
+        } else {
+            String::new()
+        };
+        println!(
+            "thread:       {:<38} turns={:<3} {}",
+            clip(&guid, 38),
+            entry.get("turns").and_then(Value::as_i64).unwrap_or(0),
+            note
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_logs(config: Config, lines: usize, grep: String) -> Result<i32, Error> {
+    let path = Path::new(&config.log_dir).join("bridge.jsonl");
+    if !path.exists() {
+        println!("(no log yet at {})", path.display());
+        return Ok(0);
+    }
+    let mut rows = logging::tail(&path.to_string_lossy(), (lines * 8).max(200));
+    if !grep.is_empty() {
+        rows.retain(|line| line.contains(&grep));
+    }
+    let skipped = rows.len().saturating_sub(lines);
+    for line in &rows[skipped..] {
+        println!("{line}");
+    }
+    if rows.is_empty() {
+        println!(
+            "(no log lines matching {:?} in the last {})",
+            grep,
+            (lines * 8).max(200)
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_probe(config: Config, options: ProbeOptions) -> Result<i32, Error> {
+    let ProbeOptions {
+        chat,
+        react: react_flag,
+        tree,
+        drill,
+        typing,
+        send_text,
+        all,
+    } = options;
+    // The daemon resolves the thread itself; this command must not need chat.db, because the
+    // terminal running it has different permissions from the job being tested.
+    let mut handle = String::new();
+    let chat_guid = chat.clone();
+    if !chat_guid.is_empty() {
+        if let Some(contact) = config.contact_for("", &chat_guid) {
+            handle = contact.handles.first().cloned().unwrap_or_default();
+        }
+    } else if let Some(contact) = config.operator_contact() {
+        handle = contact.handles.first().cloned().unwrap_or_default();
+    }
+    if chat_guid.is_empty() && handle.is_empty() {
+        eprintln!("no operator contact in config.json and no --chat; nothing to probe");
+        return Ok(2);
+    }
+    let mut kind = "read";
+    if tree || !drill.is_empty() {
+        kind = "tree";
+    }
+    if react_flag || !send_text.is_empty() {
+        kind = if send_text.is_empty() {
+            "react"
+        } else {
+            "send"
+        };
+    }
+    let mut text = send_text.clone();
+    if all {
+        kind = "full";
+        if text.is_empty() {
+            text = "iMessage bridge probe: this was a permission test.".to_string();
+        }
+    }
+    if typing {
+        kind = "typing";
+    }
+    let spec = probe::ProbeSpec {
+        kind: kind.to_string(),
+        chat: chat_guid.clone(),
+        handle: handle.clone(),
+        text,
+        menu: drill.clone(),
+        queued: crate::paths::now(),
+    };
+    let written = probe::queue(&config.state_dir, &spec)?;
+    println!(
+        "queued {kind} probe for {} ({})",
+        if chat_guid.is_empty() {
+            if handle.is_empty() {
+                "the operator thread".to_string()
+            } else {
+                handle.clone()
+            }
+        } else {
+            chat_guid.clone()
+        },
+        written
+    );
+    if !drill.is_empty() {
+        println!(
+            "walking: {}",
+            drill
+                .split('|')
+                .map(str::trim)
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" > ")
+        );
+    }
+    println!(
+        "the daemon runs it on its next poll (~{:.0}s), with its own permissions. Then:",
+        config.poll_seconds
+    );
+    println!("  bin/bridge status        # or: bin/bridge logs --grep probe");
+    if kind == "tree" {
+        println!(
+            "  less '{}'   # the outline itself, written by the daemon",
+            Path::new(&config.log_dir).join("ax-dump.txt").display()
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_grant(config: Config, pane: String) -> Result<i32, Error> {
+    let messenger = send::Messenger::from_config(&config);
+    if !pane.is_empty() {
+        grant::open_pane(&pane);
+        println!("opened System Settings for {pane}");
+        return Ok(0);
+    }
+    if std::env::var("IBRIDGE_BUNDLED").is_err() {
+        eprintln!(
+            "this shell is not the bundle, so a dialog raised here would be attributed to your \
+             terminal instead. Launching the app itself to ask:"
+        );
+        if !Path::new(&config.app_bundle).is_dir() {
+            eprintln!("not installed: run scripts/install.sh first");
+            return Ok(2);
+        }
+        // -n because the running daemon already counts as this bundle; without it, `open` just
+        // activates the daemon and drops these arguments.
+        let _ = crate::exec::run(
+            &[
+                "/usr/bin/open".to_string(),
+                "-n".to_string(),
+                "-a".to_string(),
+                config.app_bundle.clone(),
+                "--args".to_string(),
+                "grant".to_string(),
+            ],
+            30.0,
+            None,
+        );
+        println!("launched as the app. Answer the dialogs, then: bin/bridge probe --all");
+        return Ok(0);
+    }
+    println!(
+        "asking macOS for the grants, from this process. Click Allow on anything that appears."
+    );
+    let results = grant::run(&config, &messenger);
+    let failed: Vec<String> = results
+        .iter()
+        .filter(|(_name, ok, _detail)| !*ok)
+        .map(|(name, _ok, _detail)| name.clone())
+        .collect();
+    if !failed.is_empty() {
+        println!("\nstill missing: {}", failed.join(", "));
+        println!("opening the panes so you can switch them on by hand:");
+        for name in &failed {
+            grant::open_pane(name);
+        }
+        println!(
+            "\nOrder that works: Full Disk Access, then Automation, then Accessibility. Then \
+             bin/bridge probe --all; the queued reply goes out on its own."
+        );
+        return Ok(1);
+    }
+    println!("\nboth answered. Verify with: bin/bridge probe --all");
+    Ok(0)
+}
+
+fn cmd_rewind(config: Config, rows: Option<i64>, to: Option<i64>, yes: bool) -> Result<i32, Error> {
+    let state = state::State::open(&state_path(&config, false), false);
+    let watermark = state.global_watermark();
+    let count = rows.unwrap_or_else(|| (watermark - to.unwrap_or(watermark)).max(0));
+    if count > 20 && !yes {
+        eprintln!(
+            "that rewinds {count} rows and would re-answer every inbound one of them. Re-run with --yes."
+        );
+        return Ok(2);
+    }
+    std::fs::create_dir_all(&config.state_dir)?;
+    let path = Path::new(&config.state_dir).join("REWIND");
+    let mut request = serde_json::Map::new();
+    request.insert("asked".into(), json!(crate::paths::now()));
+    match to {
+        Some(value) => request.insert("to".into(), json!(value)),
+        None => request.insert("rows".into(), json!(count)),
+    };
+    std::fs::write(&path, serde_json::to_string(&Value::Object(request))?)?;
+    println!(
+        "queued rewind for the daemon ({})",
+        match to {
+            Some(value) => format!("to row {value}"),
+            None => format!("last {count} rows"),
+        }
+    );
+    println!(
+        "it applies on the next poll, about {:.0}s; threads paused right now hold the answers until they lift.",
+        config.poll_seconds
+    );
+    Ok(0)
+}
+
+fn cmd_where(config: Config) -> Result<i32, Error> {
+    let helper = send::Messenger::from_config(&config)
+        .reaction_helper()
+        .unwrap_or_else(|| "(not built)".to_string());
+    for (key, value) in [
+        ("config", config.path.clone()),
+        ("chat.db", config.db_path.clone()),
+        ("identifier", config.identifier.clone()),
+        ("rules", config.rules_file.clone()),
+        ("work root", config.work_root.clone()),
+        ("logs", config.log_dir.clone()),
+        ("state", config.state_dir.clone()),
+        ("state file", state_path(&config, false)),
+        ("pid file", pid_path(&config, false)),
+        ("reaction helper", helper),
+        ("appleScript dir", config.applescript_dir.clone()),
+    ] {
+        // `scripts/install.sh` parses these lines, so the label column stays fixed-width and
+        // every value is one path on the rest of the line.
+        let label = format!("{key}:");
+        println!("{label:<19} {value}");
+    }
+    Ok(0)
+}
+
+fn cmd_identity(config: Config, app: Option<String>) -> Result<i32, Error> {
+    let target = app.unwrap_or(config.app_bundle.clone());
+    let hash = doctor::bundle_identity(&target);
+    if hash.is_empty() {
+        eprintln!("cannot read the launcher or Info.plist inside {target}");
+        return Ok(1);
+    }
+    println!("{hash}");
+    Ok(0)
+}
+
+// -- one-off actions ------------------------------------------------------
+
+fn cmd_ask(
+    config: Config,
+    text: String,
+    contact: String,
+    fresh: bool,
+    show_prompt: bool,
+    harness: &dyn Harness,
+) -> Result<i32, Error> {
+    let chosen = config
+        .contact_by_handle(&contact)
+        .or_else(|| {
+            let lowered = contact.to_lowercase();
+            config
+                .contacts
+                .iter()
+                .find(|c| c.name.to_lowercase() == lowered)
+        })
+        .or_else(|| config.operator_contact())
+        .or_else(|| config.contacts.first())
+        .cloned();
+    let Some(contact) = chosen else {
+        eprintln!("no contacts in config.json to answer as");
+        return Ok(2);
+    };
+    let msg = Msg {
+        rowid: 0,
+        guid: "manual".to_string(),
+        text,
+        date: crate::paths::now(),
+        handle: contact.handles.first().cloned().unwrap_or_default(),
+        chat_guid: "manual".to_string(),
+        ..Default::default()
+    };
+    let turn = Turn {
+        contact: contact.clone(),
+        chat_guid: "manual".to_string(),
+        messages: vec![msg],
+        ..Default::default()
+    };
+    let prompt = agent::build_prompt(&config, &turn);
+    if show_prompt || std::env::var("IBRIDGE_SHOW_PROMPT").is_ok() {
+        eprintln!("--- prompt ---\n{prompt}\n--- reply ---");
+    }
+    let result = agent::run_agent(&config, &contact, &prompt, !fresh, None, harness);
+    let reply = agent::clean_reply(&result.text, &config);
+    let ok = result.ok();
+    if !ok {
+        eprintln!(
+            "harness exited {}: {}",
+            result.returncode,
+            clip(&result.stderr, 400)
+        );
+    }
+    let shown = if !reply.is_empty() {
+        reply
+    } else if !result.stderr.is_empty() {
+        result.stderr.clone()
+    } else {
+        "(empty answer)".to_string()
+    };
+    println!("{shown}");
+    Ok(if ok { 0 } else { 1 })
+}
+
+fn cmd_send(config: Config, target: String, text: Vec<String>, chat: String) -> Result<i32, Error> {
+    let body = text.join(" ");
+    let (guid, handle) = split_target(&config, &target, &chat)?;
+    let messenger = send::Messenger::from_config(&config);
+    let outcome = messenger.send_text(&guid, &body, &handle, 60.0);
+    println!(
+        "{}",
+        if outcome.ok {
+            format!("sent via {}", outcome.detail)
+        } else {
+            format!("failed: {}", outcome.detail)
+        }
+    );
+    if outcome.ok && !(guid.is_empty() && handle.is_empty()) {
+        let mut state = state::State::open(&state_path(&config, false), false);
+        state.note_send(if guid.is_empty() { &handle } else { &guid }, &body);
+        state.save()?;
+    }
+    Ok(if outcome.ok { 0 } else { 1 })
+}
+
+fn cmd_react(
+    config: Config,
+    target: String,
+    tapback: Option<String>,
+    match_text: String,
+    list: bool,
+) -> Result<i32, Error> {
+    let messenger = send::Messenger::from_config(&config);
+    if list {
+        let Some(helper) = messenger.reaction_helper() else {
+            eprintln!("helper missing: run scripts/build-react.sh");
+            return Ok(1);
+        };
+        return crate::exec::inherit(&[helper, "--list".to_string()])
+            .map_err(|exc| Error::Other(exc.to_string()));
+    }
+    let Some(tapback) = tapback else {
+        eprintln!("pick a tapback: {}", TAPBACKS.join(", "));
+        return Ok(2);
+    };
+    let needle = if !match_text.is_empty() {
+        match_text
+    } else {
+        last_inbound_text(&config, &target)
+    };
+    messenger.open_thread(&target, "", 20.0);
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    let outcome = messenger.react(&target, &tapback, &needle, false, "", 25.0);
+    println!(
+        "{}",
+        if outcome.ok {
+            if outcome.detail.is_empty() {
+                "reacted".to_string()
+            } else {
+                outcome.detail
+            }
+        } else {
+            format!("failed: {}", outcome.detail)
+        }
+    );
+    Ok(if outcome.ok { 0 } else { 1 })
+}
+
+fn last_inbound_text(config: &Config, chat_guid: &str) -> String {
+    let Ok(mut store) = ChatStore::open(&config.db_path) else {
+        return String::new();
+    };
+    let latest = store.latest_rowid();
+    let inbound: Vec<Msg> = store
+        .rows_after((latest - 40).max(0), 400)
+        .into_iter()
+        .filter(|msg| !msg.from_me && msg.chat_guid == chat_guid && !msg.text.is_empty())
+        .collect();
+    inbound
+        .last()
+        .map(|msg| msg.text.clone())
+        .unwrap_or_default()
+}
+
+fn cmd_pause(config: Config, flags: ThreadFlags2, resume: bool) -> Result<i32, Error> {
+    let mut state = state::State::open(&state_path(&config, false), false);
+    let path = Path::new(&config.state_dir).join("PAUSE");
+    std::fs::create_dir_all(&config.state_dir)?;
+    if resume {
+        if !flags.chat.is_empty() {
+            state.resume(&flags.chat);
+            println!("thread {} resumed", flags.chat);
+        } else {
+            if path.exists() {
+                let _ = std::fs::remove_file(&path);
+            }
+            for guid in state.thread_guids() {
+                state.resume(&guid);
+            }
+            println!("resumed: removed {}", path.display());
+        }
+    } else if !flags.chat.is_empty() {
+        let seconds = if flags.seconds > 0.0 {
+            flags.seconds
+        } else {
+            3600.0 * 24.0 * 365.0
+        };
+        state.pause(&flags.chat, seconds, "paused by hand");
+        println!(
+            "thread {} paused{}",
+            flags.chat,
+            if flags.seconds > 0.0 {
+                format!(" for {:.0}m", flags.seconds / 60.0)
+            } else {
+                " until resumed".to_string()
+            }
+        );
+    } else {
+        state::write_pause(&path.to_string_lossy(), flags.seconds)?;
+        println!(
+            "paused everything{}",
+            if flags.seconds > 0.0 {
+                format!(", auto-resume in {:.0}m", flags.seconds / 60.0)
+            } else {
+                String::new()
+            }
+        );
+    }
+    state.save()?;
+    Ok(0)
+}
+
+// -- helpers --------------------------------------------------------------
+
+/// A target is either a chat guid (it contains `;`) or a handle to look up.
+fn split_target(config: &Config, target: &str, chat: &str) -> Result<(String, String), Error> {
+    if target.contains(';') {
+        return Ok((target.to_string(), String::new()));
+    }
+    if !chat.is_empty() {
+        return Ok((chat.to_string(), target.to_string()));
+    }
+    let mut guid = String::new();
+    let digits = last_digits(target, 10);
+    if let Ok(store) = ChatStore::open(&config.db_path) {
+        for row in store.chats(300, 365 * 20) {
+            if !digits.is_empty() && last_digits(&row.guid, 10) == digits {
+                guid = row.guid;
+                break;
+            }
+        }
+    }
+    Ok((guid, target.to_string()))
+}
+
+fn last_digits(text: &str, count: usize) -> String {
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    let chars: Vec<char> = digits.chars().collect();
+    if chars.len() <= count {
+        digits
+    } else {
+        chars[chars.len() - count..].iter().collect()
+    }
+}
+
+fn state_path(config: &Config, rehearsal: bool) -> String {
+    Path::new(&config.state_dir)
+        .join(if rehearsal {
+            "dry-run.json"
+        } else {
+            "state.json"
+        })
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn pid_path(config: &Config, rehearsal: bool) -> String {
+    Path::new(&config.state_dir)
+        .join(if rehearsal {
+            "dry-run.pid"
+        } else {
+            "bridge.pid"
+        })
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn running(config: &Config) -> Option<u32> {
+    let path = pid_path(config, false);
+    let text = std::fs::read_to_string(path).ok()?;
+    let pid = text.trim().parse::<u32>().ok()?;
+    state::process_alive(pid as i64).then_some(pid)
+}
+
+fn lock(config: &Config, rehearsal: bool) -> Result<state::PidLock, Error> {
+    std::fs::create_dir_all(&config.state_dir)?;
+    state::PidLock::acquire(&pid_path(config, rehearsal)).map_err(Into::into)
+}
+
+fn bridge(config: &Config, flags: &TurnFlags, rehearsal: bool) -> Bridge {
+    Bridge::new(
+        config.clone(),
+        state::State::open(&state_path(config, rehearsal), rehearsal),
+        Options {
+            dry_run: rehearsal,
+            use_agent: !flags.no_agent,
+            fake_reply: flags.reply.clone(),
+        },
+    )
+}
+
+fn format_time(seconds: f64) -> String {
+    Local
+        .timestamp_opt(seconds.floor() as i64, 0)
+        .single()
+        .map(|moment| moment.format("%H:%M:%S").to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// `status --json` is diffed by humans, so key order should not move between runs.
+fn sort_value(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            for key in keys {
+                out.insert(key.clone(), sort_value(&map[key]));
+            }
+            Value::Object(out)
+        }
+        Value::Array(rows) => Value::Array(rows.iter().map(sort_value).collect()),
+        other => other.clone(),
+    }
+}

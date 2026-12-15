@@ -1,0 +1,85 @@
+{
+  "identifier": "com.example.imessage-bridge",
+  "chat_database": "~/Library/Messages/chat.db",
+
+  "poll_seconds": 2,
+  "quiet_seconds": 4,
+  "max_messages_per_turn": 10,
+  "start_mode": "new_only",
+  "history_lookback_messages": 8,
+
+  "contacts": [
+    { "name": "Me", "handles": ["+15551234567"], "tier": "operator" },
+    { "name": "Dana", "handles": ["+15559876543"], "tier": "trusted", "tools": ["read", "search"] },
+    { "name": "Lee", "handles": ["lee@example.com"], "tier": "limited", "enabled": false }
+  ],
+  "operator_chat": "iMessage;-;+15551234567",
+  "notify_unlisted": true,
+
+  "ack": {
+    "enabled": true,
+    "method": "model",
+    "pick_timeout_seconds": 30,
+    "pick_thinking": "off",
+    "default_tapback": "like",
+    "fallback_text": "",
+    "rules": [
+      { "tapback": "question", "when": "asks" },
+      { "tapback": "laugh", "when": "funny" },
+      { "tapback": "love", "when": "warm" },
+      { "tapback": "love", "when": "hardnews" },
+      { "tapback": "emphasize", "when": "urgent" },
+      { "tapback": "dislike", "when": "hostile" },
+      { "tapback": "emphasize", "pattern": "^(asap|urgent|blocker)" }
+    ],
+    "mark_read": true,
+    "immediate": true
+  },
+
+  "agent": {
+    "binary": "tau",
+    "model": null,
+    "thinking": null,
+    "max_turns": 32,
+    "timeout_seconds": 420,
+    "work_root": "~/Library/Application Support/iMessageBridge/work",
+    "rules_file": "rules/operator.example.md",
+    "without_extensions": ["ask-user-question", "structured-output"],
+    "extra_args": []
+  },
+
+  "reply": {
+    "max_chars": 3000,
+    "strip_markdown": true,
+    "no_reply_token": "NO_REPLY",
+    "split_token": "\n---\n",
+    "failure_text": "Something went wrong on my end. Try again in a minute.",
+    "typing_placeholder": "",
+    "typing_indicator": true,
+    "typing_interval_seconds": 2.5
+  },
+
+  "limits": {
+    "max_replies_per_hour": 40,
+    "min_seconds_between_turns": 3,
+    "takeover_pause_minutes": 20,
+    "pause_operator_thread": false,
+    "unlisted_notice_minutes": 60,
+    "max_attachment_mb": 12
+  },
+
+  "logging": {
+    "dir": "~/Library/Application Support/iMessageBridge/logs",
+    "state_dir": "~/Library/Application Support/iMessageBridge/state",
+    "level": "info",
+    "keep_days": 14
+  },
+
+  "helpers": {
+    "applescript_dir": "applescript",
+    "reaction_binary": "bin/ibreact",
+    "app_bundle": "~/Applications/iMessage Bridge.app"
+  },
+
+  "heartbeat_minutes": 15
+}

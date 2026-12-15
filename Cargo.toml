@@ -1,0 +1,36 @@
+[package]
+name = "imessage-bridge"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Answer allowlisted iMessage threads with a local agent CLI (Tau) doing the thinking."
+license = "MIT"
+repository = "https://github.com/rajivsarvepalli/tau-imessage-bridge"
+keywords = ["imessage", "macos", "bridge", "agent", "tau"]
+categories = ["command-line-utilities"]
+
+[lib]
+name = "imessage_bridge"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bridge"
+path = "src/main.rs"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+plist = "1"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+wait-timeout = "0.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+strip = true

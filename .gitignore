@@ -1,0 +1,9 @@
+target/
+config.json
+.env
+state/
+logs/
+work/
+bin/ibreact
+.DS_Store
+*.corrupt-*

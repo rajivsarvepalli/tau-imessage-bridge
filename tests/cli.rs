@@ -1,0 +1,350 @@
+//! CLI smoke tests, run against the real binary. Nothing here sends or receives anything: the
+//! config the tests build points the harness, the AppleScript directory and the helper at paths
+//! that do not exist, and the child inherits the test guard.
+
+mod support;
+
+use serde_json::{Value, json};
+use std::path::Path;
+use std::process::Command;
+use support::{FRIEND_CHAT, FakeDatabase, TempDir, fixture, fixture_with_db};
+
+struct Output {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+fn bridge(config: &str, args: &[&str]) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_bridge"))
+        .args(["-c", config])
+        .args(args)
+        .env("IBRIDGE_TEST_GUARD", "1")
+        .env("IBRIDGE_LOG_STDERR", "0")
+        .output()
+        .expect("the bridge binary was built by the test run");
+    Output {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn where_prints_the_paths_a_bug_report_needs() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["where"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    for needle in ["state file:", "chat.db:", "identifier:", "reaction helper:"] {
+        assert!(
+            out.stdout.contains(needle),
+            "{needle} missing from\n{}",
+            out.stdout
+        );
+    }
+}
+
+#[test]
+fn version_comes_from_the_crate() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["--version"]);
+    assert_eq!(out.code, 0);
+    assert!(
+        out.stdout.contains(imessage_bridge::version()),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn status_is_machine_readable() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["status", "--json"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    let payload: Value = serde_json::from_str(&out.stdout).expect("status --json is JSON");
+    assert_eq!(payload["contacts"][0]["tier"], json!("operator"));
+    assert!(payload.get("watermark").is_some());
+    assert_eq!(payload["paused"], json!(false));
+}
+
+#[test]
+fn status_says_what_is_waiting_to_send() {
+    let f = fixture(json!({}));
+    let mut state = imessage_bridge::state::State::open(
+        &Path::new(&f.config.state_dir)
+            .join("state.json")
+            .to_string_lossy(),
+        false,
+    );
+    state.queue_retry(FRIEND_CHAT, "queued while Messages was closed", "", "");
+    state.save().expect("save");
+    let out = bridge(&f.path, &["status"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("waiting to send: 1"), "{}", out.stdout);
+}
+
+#[test]
+fn doctor_reports_and_exits_nonzero_when_something_is_broken() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["doctor"]);
+    assert_eq!(
+        out.code, 1,
+        "a temp config has no chat.db, so this must fail\n{}",
+        out.stdout
+    );
+    assert!(out.stdout.contains("FAIL"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("fix:"),
+        "a failing check has to name the setting to change:\n{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn permissions_lists_the_three() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["doctor", "--permissions"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    for needle in ["Full Disk Access", "Automation", "Accessibility"] {
+        assert!(out.stdout.contains(needle), "{needle} missing");
+    }
+    assert!(
+        out.stdout.contains("com.example.bridge-test"),
+        "the recipe names the identifier from config, not a hard-coded one"
+    );
+}
+
+#[test]
+fn logs_says_so_when_there_are_none() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["logs"]);
+    assert_eq!(out.code, 0);
+    assert!(out.stdout.contains("no log yet"), "{}", out.stdout);
+}
+
+#[test]
+fn pause_and_resume_round_trip() {
+    let f = fixture(json!({}));
+    let pause_file = Path::new(&f.config.state_dir).join("PAUSE");
+    assert_eq!(bridge(&f.path, &["pause"]).code, 0);
+    assert!(pause_file.exists(), "pause must write the switch");
+    assert!(
+        bridge(&f.path, &["status"])
+            .stdout
+            .contains("paused:       yes")
+    );
+    assert_eq!(bridge(&f.path, &["resume"]).code, 0);
+    assert!(!pause_file.exists(), "resume must remove it");
+}
+
+#[test]
+fn pausing_one_thread_leaves_the_global_switch_alone() {
+    let f = fixture(json!({}));
+    let out = bridge(
+        &f.path,
+        &["pause", "--chat", FRIEND_CHAT, "--seconds", "60"],
+    );
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        !Path::new(&f.config.state_dir).join("PAUSE").exists(),
+        "one thread's pause must not disarm the daemon"
+    );
+    let status: Value =
+        serde_json::from_str(&bridge(&f.path, &["status", "--json"]).stdout).expect("status json");
+    let paused_until = status["threads"][FRIEND_CHAT]["paused_until"].as_f64();
+    assert!(
+        paused_until.unwrap_or(0.0) > imessage_bridge::paths::now(),
+        "{status}"
+    );
+}
+
+#[test]
+fn a_broken_config_exits_two() {
+    let dir = TempDir::new("cli-broken");
+    let path = dir.join("broken.json");
+    std::fs::write(&path, r#"{"contacts": [{"name": "x"}]}"#).expect("write config");
+    let out = bridge(&path.to_string_lossy(), &["where"]);
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("config:"), "{}", out.stderr);
+}
+
+#[test]
+fn an_unreadable_database_exits_four() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["once"]);
+    assert_eq!(out.code, 4, "{}", out.stdout);
+    assert!(
+        out.stderr.contains("no chat.db") || out.stderr.contains("Full Disk Access"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn replay_rehearses_without_sending() {
+    let mut fake = FakeDatabase::new();
+    fake.chat("+15551234567", FRIEND_CHAT, "", 1);
+    for index in 0..3 {
+        fake.inbound(FRIEND_CHAT, "+15551234567", &format!("old {index}"));
+    }
+    let f = fixture_with_db(json!({}), &fake.path);
+    let out = bridge(&f.path, &["dry-run", "--replay", "2", "--no-agent"]);
+    assert_eq!(out.code, 0, "{}\n{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("rehearsed"), "{}", out.stdout);
+    assert!(
+        !out.stdout.contains("old 0"),
+        "the replay window starts one row back"
+    );
+    let log = std::fs::read_to_string(Path::new(&f.config.log_dir).join("bridge.jsonl"))
+        .expect("the rehearsal logged what it would have done");
+    assert!(
+        log.contains("would_send") || log.contains("inbound"),
+        "{log}"
+    );
+}
+
+#[test]
+fn send_reports_the_missing_script_rather_than_pretending() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["send", FRIEND_CHAT, "hello"]);
+    assert_eq!(out.code, 1);
+    assert!(
+        out.stdout.contains("missing AppleScript") || out.stdout.contains("failed"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn react_requires_one_of_the_six() {
+    let f = fixture(json!({}));
+    let missing = bridge(&f.path, &["react", FRIEND_CHAT]);
+    assert_eq!(missing.code, 2, "no tapback named: {}", missing.stderr);
+    let bogus = bridge(&f.path, &["react", FRIEND_CHAT, "middlefinger"]);
+    assert_eq!(bogus.code, 2, "clap rejects a name that is not a tapback");
+}
+
+#[test]
+fn probe_queues_a_request_for_the_daemon() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["probe", "--all"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("queued full probe"), "{}", out.stdout);
+    let queued = Path::new(&f.config.state_dir).join("PROBE");
+    assert!(
+        queued.exists(),
+        "the request file is how the daemon is told"
+    );
+    let spec: Value = serde_json::from_str(&std::fs::read_to_string(&queued).unwrap()).unwrap();
+    assert_eq!(spec["kind"], json!("full"));
+    assert_eq!(
+        spec["handle"],
+        json!("+15550000001"),
+        "an unaddressed probe goes to the operator"
+    );
+}
+
+#[test]
+fn a_probe_without_an_operator_says_so() {
+    let f = fixture(json!({"contacts": []}));
+    let out = bridge(&f.path, &["probe"]);
+    assert_eq!(out.code, 2);
+    assert!(out.stderr.contains("no operator contact"), "{}", out.stderr);
+}
+
+#[test]
+fn a_big_rewind_needs_consent() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["rewind", "--rows", "500"]);
+    assert_eq!(out.code, 2, "{}", out.stdout);
+    assert!(out.stderr.contains("--yes"), "{}", out.stderr);
+    assert!(!Path::new(&f.config.state_dir).join("REWIND").exists());
+    let out = bridge(&f.path, &["rewind", "--rows", "500", "--yes"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(Path::new(&f.config.state_dir).join("REWIND").exists());
+}
+
+#[test]
+fn ask_reports_that_the_harness_is_missing() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["ask", "what is the time"]);
+    assert_eq!(out.code, 1, "{}", out.stdout);
+    assert!(
+        out.stderr.contains("harness exited") || out.stderr.contains("not on PATH"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn ask_can_show_the_prompt_it_built() {
+    let f = fixture(json!({}));
+    let out = bridge(
+        &f.path,
+        &[
+            "ask",
+            "--show-prompt",
+            "--contact",
+            "Friend",
+            "did the invoice go out?",
+        ],
+    );
+    assert!(
+        out.stderr.contains("<inbound from=\"Friend"),
+        "{}",
+        out.stderr
+    );
+    assert!(out.stderr.contains("--- reply ---"));
+}
+
+#[test]
+fn chats_reports_the_database_problem_rather_than_an_empty_table() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["chats"]);
+    assert_eq!(out.code, 4, "{}", out.stderr);
+}
+
+#[test]
+fn identity_names_the_bundle_it_could_not_read() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["identity", "/no/such.app"]);
+    assert_eq!(out.code, 1);
+    assert!(out.stderr.contains("cannot read"), "{}", out.stderr);
+}
+
+#[test]
+fn grant_refuses_to_ask_from_an_unbundled_shell() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["grant"]);
+    // Not bundled, and no app installed at the temp path: it says what to do instead.
+    assert!(
+        out.stderr.contains("not the bundle") || out.stderr.contains("not installed"),
+        "{}",
+        out.stderr
+    );
+}
+
+#[test]
+fn grant_can_open_a_named_pane_only() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["grant", "--pane", "accessibility"]);
+    // The child runs under the guard, so nothing actually opened; the point is the name is
+    // accepted and an unknown one is not.
+    assert!(
+        out.code == 0 || out.code == 2,
+        "code {} stderr {}",
+        out.code,
+        out.stderr
+    );
+    let bogus = bridge(&f.path, &["grant", "--pane", "icloud"]);
+    assert_eq!(bogus.code, 2, "clap rejects a pane it does not know");
+}
+
+#[test]
+fn ask_answers_as_the_operator_when_nobody_is_named() {
+    // `bridge ask` is the "talk to your own harness" path, so its default identity is you.
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["ask", "--show-prompt", "what is the time"]);
+    assert!(out.stderr.contains("<inbound from=\"Me"), "{}", out.stderr);
+    assert!(out.stderr.contains("tier: operator"), "{}", out.stderr);
+}

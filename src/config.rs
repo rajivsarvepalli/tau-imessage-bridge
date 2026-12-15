@@ -1,0 +1,711 @@
+//! Configuration: loading, validation, and the allowlist.
+//!
+//! One JSON file holds everything operator-specific — which threads may be answered, which
+//! harness to call, where state lives, how to acknowledge. Nothing personal is compiled in, so
+//! the same binary works for any Mac and any set of correspondents.
+
+use std::path::{Path, PathBuf};
+
+use regex::Regex;
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+use crate::paths;
+
+pub const TIERS: [&str; 3] = ["operator", "trusted", "limited"];
+pub const ACK_METHODS: [&str; 4] = ["tapback", "text", "model", "none"];
+pub const START_MODES: [&str; 2] = ["new_only", "catch_up"];
+
+/// The six tapbacks Messages offers. The row menu's Tapback submenu holds Heart, Thumbs up,
+/// Thumbs down, Ha ha!, Exclamation mark and Question mark. An arbitrary emoji needs "Add Emoji
+/// as Tapback", which opens a character panel that stops Messages answering Accessibility at
+/// all, so these six are the whole reachable set for an unattended reaction.
+pub const TAPBACKS: [&str; 6] = ["love", "like", "dislike", "laugh", "emphasize", "question"];
+
+pub fn tapback_emoji(tapback: &str) -> &'static str {
+    match tapback {
+        "love" => "❤️",
+        "like" => "👍",
+        "dislike" => "👎",
+        "laugh" => "😂",
+        "emphasize" => "‼️",
+        "question" => "❓",
+        _ => "?",
+    }
+}
+
+pub type ConfigError = Error;
+
+/// Where `bridge` looks for config.json when nothing says otherwise: `$IBRIDGE_CONFIG`, then
+/// `./config.json`, then `~/.config/imessage-bridge/config.json`. The last one is what makes the
+/// crate usable as a library from a directory that is not a checkout.
+pub fn default_path() -> String {
+    if let Ok(value) = std::env::var("IBRIDGE_CONFIG") {
+        if !value.trim().is_empty() {
+            return paths::expand(&value);
+        }
+    }
+    let local = Path::new("config.json");
+    if local.is_file() {
+        return paths::expand(&local.to_string_lossy());
+    }
+    let xdg = std::env::var("XDG_CONFIG_HOME")
+        .unwrap_or_else(|_| paths::home().join(".config").to_string_lossy().into_owned());
+    PathBuf::from(xdg)
+        .join("imessage-bridge")
+        .join("config.json")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// One allowlisted correspondent.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct Contact {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub handles: Vec<String>,
+    #[serde(default = "default_tier")]
+    pub tier: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub max_turns: Option<i64>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub chat_guids: Vec<String>,
+}
+
+fn default_tier() -> String {
+    "trusted".to_string()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Contact {
+    pub fn keys(&self) -> Vec<(String, String)> {
+        self.handles.iter().map(|h| handle_key(h)).collect()
+    }
+
+    pub fn matches(&self, handle: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let probe = handle_key(handle);
+        self.keys().contains(&probe)
+    }
+
+    pub fn matches_chat(&self, chat_guid: &str) -> bool {
+        self.chat_guids
+            .iter()
+            .any(|guid| chat_guid == guid || chat_guid.ends_with(guid.as_str()))
+    }
+
+    /// The directory name and session key for this contact: stable, filesystem-safe, derived
+    /// from the first handle so renaming them does not fork the conversation.
+    pub fn slug(&self) -> String {
+        let seed = self
+            .handles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| self.name.clone());
+        slugify(&seed)
+    }
+}
+
+/// Canonical form of a handle, so `+1 (202) 555-0142` matches `+12025550142`.
+///
+/// Phone numbers compare on the last ten digits because Messages writes some rows with a country
+/// code and some without, depending on how the thread started.
+pub fn handle_key(raw: &str) -> (String, String) {
+    let text = raw.trim().to_lowercase();
+    if text.contains('@') {
+        return ("email".into(), text);
+    }
+    let digits: String = text.chars().filter(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return ("raw".into(), text);
+    }
+    let tail = if digits.chars().count() > 10 {
+        let all: Vec<char> = digits.chars().collect();
+        all[all.len() - 10..].iter().collect()
+    } else {
+        digits.clone()
+    };
+    ("phone".into(), tail)
+}
+
+pub fn slugify(text: &str) -> String {
+    let trimmed = if text.trim().is_empty() {
+        "contact"
+    } else {
+        text.trim()
+    };
+    let cleaned = Regex::new(r"[^a-zA-Z0-9]+")
+        .expect("static pattern")
+        .replace_all(trimmed, "-")
+        .to_lowercase();
+    let cut = cleaned.trim_matches('-').to_string();
+    if cut.is_empty() {
+        "contact".to_string()
+    } else {
+        cut
+    }
+}
+
+/// Read `KEY=VALUE` lines into the environment, without overriding what is already set.
+///
+/// launchd hands a job a bare environment, so provider keys exported from a shell rc never
+/// arrive. A `.env` next to config.json does, and it stays out of git.
+pub fn apply_env_file(path: &str) -> Vec<String> {
+    let mut loaded = Vec::new();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return loaded;
+    };
+    for line in text.lines() {
+        let text = line.trim();
+        if text.is_empty() || text.starts_with('#') || !text.contains('=') {
+            continue;
+        }
+        let (key, value) = text.split_once('=').unwrap_or_default();
+        let key = key.replace("export", "").trim().to_string();
+        let value = value
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_string();
+        if !key.is_empty() && std::env::var(&key).is_err() {
+            // Safety: called from main() before any thread exists, which is the only place
+            // env mutation is sound.
+            unsafe { std::env::set_var(&key, &value) };
+            loaded.push(key);
+        }
+    }
+    loaded
+}
+
+/// A `{ "tapback": "love", "when": "warm" }` or `{ "tapback": "laugh", "pattern": "^lmao" }` entry.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct AckRule {
+    #[serde(default)]
+    pub tapback: String,
+    #[serde(default)]
+    pub pattern: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+/// Typed view over config.json. Unknown keys are kept in [`Config::raw`] and ignored, so an
+/// older binary runs a newer file rather than refusing to start.
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub raw: Value,
+    pub path: String,
+
+    pub identifier: String,
+    pub db_path: String,
+    pub poll_seconds: f64,
+    pub heartbeat_minutes: f64,
+    pub quiet_seconds: f64,
+    pub max_messages_per_turn: i64,
+    pub start_mode: String,
+    pub history_lookback: i64,
+    pub operator_chat: String,
+    pub notify_unlisted: bool,
+
+    pub ack_enabled: bool,
+    pub ack_method: String,
+    pub ack_default: String,
+    pub ack_fallback_text: String,
+    pub ack_mark_read: bool,
+    pub ack_immediate: bool,
+    pub ack_rules: Vec<AckRule>,
+    pub ack_pick_model: Option<String>,
+    pub ack_pick_timeout: f64,
+    pub ack_pick_thinking: String,
+
+    pub agent_binary: String,
+    pub agent_model: Option<String>,
+    pub agent_thinking: Option<String>,
+    pub agent_max_turns: i64,
+    pub agent_timeout: i64,
+    pub work_root: String,
+    pub without_extensions: Vec<String>,
+    pub extra_args: Vec<String>,
+    pub rules_file: String,
+
+    pub reply_max_chars: usize,
+    pub strip_markdown: bool,
+    pub no_reply_token: String,
+    pub split_token: String,
+    pub failure_text: String,
+    pub typing_placeholder: String,
+    pub typing_indicator: bool,
+    pub typing_interval: f64,
+
+    pub max_replies_per_hour: i64,
+    pub min_seconds_between_turns: f64,
+    pub takeover_pause_seconds: f64,
+    pub pause_operator_thread: bool,
+    pub unlisted_notice_seconds: f64,
+    pub max_attachment_bytes: i64,
+
+    pub log_dir: String,
+    pub state_dir: String,
+    pub log_level: String,
+    pub log_keep_days: i64,
+
+    pub applescript_dir: String,
+    pub reaction_binary: String,
+    /// The AppleScript interpreter. A test points this at something that does not exist rather
+    /// than depending on a global "do not shell out" flag.
+    pub osascript: String,
+    /// The .app bundle the LaunchAgent runs, i.e. the thing macOS grants permissions to.
+    pub app_bundle: String,
+
+    pub contacts: Vec<Contact>,
+}
+
+/// Lenient lookups over a JSON object. A wrong type reads as "absent" and takes the default,
+/// which is what the Python `raw.get(key, default)` did; nonsense that matters is caught in
+/// [`Config::validate`] rather than silently becoming a default.
+trait Lookup {
+    fn obj(&self, key: &str) -> Value;
+    fn str_or(&self, key: &str, default: &str) -> String;
+    fn opt_str(&self, key: &str) -> Option<String>;
+    fn f64_or(&self, key: &str, default: f64) -> f64;
+    fn i64_or(&self, key: &str, default: i64) -> i64;
+    fn bool_or(&self, key: &str, default: bool) -> bool;
+    fn list(&self, key: &str) -> Vec<Value>;
+}
+
+impl Lookup for Value {
+    fn obj(&self, key: &str) -> Value {
+        self.get(key)
+            .filter(|v| v.is_object())
+            .cloned()
+            .unwrap_or_else(|| Value::Object(serde_json::Map::new()))
+    }
+
+    fn str_or(&self, key: &str, default: &str) -> String {
+        match self.get(key) {
+            Some(Value::String(text)) if !text.is_empty() => text.clone(),
+            Some(Value::String(_)) => default.to_string(),
+            Some(Value::Null) | None => default.to_string(),
+            Some(other) => other.to_string(),
+        }
+    }
+
+    fn opt_str(&self, key: &str) -> Option<String> {
+        match self.get(key) {
+            Some(Value::String(text)) if !text.trim().is_empty() => Some(text.trim().to_string()),
+            Some(Value::Null) | None => None,
+            Some(other) if other.is_number() => Some(other.to_string()),
+            _ => None,
+        }
+    }
+
+    fn f64_or(&self, key: &str, default: f64) -> f64 {
+        match self.get(key) {
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(default),
+            Some(Value::String(text)) => text.trim().parse().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    fn i64_or(&self, key: &str, default: i64) -> i64 {
+        match self.get(key) {
+            Some(Value::Number(n)) => n.as_i64().unwrap_or(default),
+            Some(Value::String(text)) => text.trim().parse().unwrap_or(default),
+            _ => default,
+        }
+    }
+
+    fn bool_or(&self, key: &str, default: bool) -> bool {
+        match self.get(key) {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(text)) => {
+                matches!(text.trim().to_lowercase().as_str(), "1" | "true" | "yes")
+            }
+            Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0) != 0.0,
+            _ => default,
+        }
+    }
+
+    fn list(&self, key: &str) -> Vec<Value> {
+        self.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    }
+}
+
+impl Config {
+    /// Load and validate. `path` of `None` uses [`default_path`].
+    pub fn load(path: Option<&str>) -> Result<Config> {
+        let chosen = paths::expand(&path.map(str::to_string).unwrap_or_else(default_path));
+        if !Path::new(&chosen).is_file() {
+            return Err(Error::Config(format!("no config at {chosen}")));
+        }
+        let text = std::fs::read_to_string(&chosen)?;
+        let raw: Value = serde_json::from_str(&text)
+            .map_err(|exc| Error::Config(format!("{chosen} is not valid JSON: {exc}")))?;
+        if !raw.is_object() {
+            return Err(Error::Config(format!(
+                "{chosen} must contain a JSON object"
+            )));
+        }
+        Config::from_value(raw, chosen)
+    }
+
+    pub fn from_value(raw: Value, path: String) -> Result<Config> {
+        let base = Path::new(&path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let expand = |value: &str| paths::expand_in(value, &base);
+
+        // Support files default to the per-user location launchd can reach, not to the current
+        // directory: a daemon started from `/` would otherwise scatter logs beside itself.
+        let support = paths::expand(&format!(
+            "~/Library/Application Support/{}",
+            app_support_name(&raw)
+        ));
+        let logs = raw.obj("logging");
+        let default_log_dir = expand(&format!("{support}/logs"));
+        let log_dir = expand(&logs.str_or("dir", &default_log_dir));
+        let default_state_dir = Path::new(&log_dir)
+            .parent()
+            .map(|p| p.join("state"))
+            .unwrap_or_else(|| PathBuf::from(&log_dir));
+        let state_dir = expand(&logs.str_or("state_dir", &default_state_dir.to_string_lossy()));
+
+        let agent = raw.obj("agent");
+        let helpers = raw.obj("helpers");
+        let root = paths::install_root();
+        let rules_value = agent.str_or("rules_file", "rules/operator.example.md");
+        let rules_file = if Path::new(&rules_value).is_absolute() {
+            rules_value.clone()
+        } else {
+            expand(&rules_value)
+        };
+        let reaction_binary = std::env::var("IBRIDGE_REACT_BIN").unwrap_or_else(|_| {
+            helpers.str_or(
+                "reaction_binary",
+                &root.join("bin").join("ibreact").to_string_lossy(),
+            )
+        });
+
+        let ack = raw.obj("ack");
+        let reply = raw.obj("reply");
+        let limits = raw.obj("limits");
+
+        let mut contacts: Vec<Contact> = Vec::new();
+        for (index, entry) in raw.list("contacts").into_iter().enumerate() {
+            let Some(object) = entry.as_object() else {
+                return Err(Error::Config(format!(
+                    "contacts[{index}] must be an object"
+                )));
+            };
+            let handles: Vec<String> = object
+                .get("handles")
+                .and_then(Value::as_array)
+                .map(|rows| {
+                    rows.iter()
+                        .map(|v| v.to_string().trim_matches('"').to_string())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if handles.is_empty() {
+                return Err(Error::Config(format!(
+                    "contacts[{index}] needs a non-empty handles list"
+                )));
+            }
+            let tier = object
+                .get("tier")
+                .and_then(Value::as_str)
+                .unwrap_or("trusted")
+                .to_string();
+            if !TIERS.contains(&tier.as_str()) {
+                return Err(Error::Config(format!(
+                    "contacts[{index}] tier '{tier}' must be one of {}",
+                    TIERS.join(", ")
+                )));
+            }
+            let tools = match object.get("tools") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(rows)) if !rows.is_empty() => Some(
+                    rows.iter()
+                        .map(|v| v.to_string().trim_matches('"').to_string())
+                        .collect(),
+                ),
+                Some(Value::Array(_)) => {
+                    return Err(Error::Config(format!(
+                        "contacts[{index}] tools must be null or a non-empty list"
+                    )));
+                }
+                Some(_) => {
+                    return Err(Error::Config(format!(
+                        "contacts[{index}] tools must be null or a list"
+                    )));
+                }
+            };
+            let max_turns = match object.get("max_turns") {
+                Some(Value::Number(n)) => n.as_i64().filter(|v| *v != 0),
+                _ => None,
+            };
+            contacts.push(Contact {
+                name: object
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| handles[0].clone()),
+                handles,
+                tier,
+                enabled: object
+                    .get("enabled")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+                tools,
+                max_turns,
+                note: object
+                    .get("note")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                chat_guids: object
+                    .get("chat_guids")
+                    .and_then(Value::as_array)
+                    .map(|rows| {
+                        rows.iter()
+                            .map(|v| v.to_string().trim_matches('"').to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            });
+        }
+
+        let config = Config {
+            raw: raw.clone(),
+            path: path.clone(),
+            identifier: raw.str_or("identifier", "local.imessage-bridge"),
+            db_path: expand(&raw.str_or("chat_database", "~/Library/Messages/chat.db")),
+            poll_seconds: raw.f64_or("poll_seconds", 2.0),
+            heartbeat_minutes: raw.f64_or("heartbeat_minutes", 15.0),
+            quiet_seconds: raw.f64_or("quiet_seconds", 4.0),
+            max_messages_per_turn: raw.i64_or("max_messages_per_turn", 10),
+            start_mode: raw.str_or("start_mode", "new_only"),
+            history_lookback: raw.i64_or("history_lookback_messages", 8),
+            operator_chat: raw.str_or("operator_chat", ""),
+            notify_unlisted: raw.bool_or("notify_unlisted", true),
+
+            ack_enabled: ack.bool_or("enabled", true),
+            ack_method: ack.str_or("method", "tapback"),
+            ack_default: ack.str_or("default_tapback", "like"),
+            ack_fallback_text: ack.str_or("fallback_text", ""),
+            ack_mark_read: ack.bool_or("mark_read", true),
+            ack_immediate: ack.bool_or("immediate", true),
+            ack_rules: ack
+                .list("rules")
+                .into_iter()
+                .filter_map(|entry| serde_json::from_value::<AckRule>(entry).ok())
+                .collect(),
+            // With method=model the reaction is a decision rather than a regex read: one no-tools
+            // harness call that costs a few seconds and nothing else. These bound that call so a
+            // slow local model cannot hold the poll loop hostage before a reply is even started.
+            ack_pick_model: ack.opt_str("pick_model"),
+            ack_pick_timeout: ack.f64_or("pick_timeout_seconds", 30.0),
+            ack_pick_thinking: ack.str_or("pick_thinking", "off"),
+
+            agent_binary: agent.str_or("binary", "tau"),
+            agent_model: agent.opt_str("model"),
+            agent_thinking: agent.opt_str("thinking"),
+            agent_max_turns: agent.i64_or("max_turns", 24),
+            agent_timeout: agent.i64_or("timeout_seconds", 420),
+            work_root: expand(&agent.str_or("work_root", &format!("{support}/work"))),
+            without_extensions: agent
+                .list("without_extensions")
+                .into_iter()
+                .map(|v| v.to_string().trim_matches('"').to_string())
+                .collect(),
+            extra_args: agent
+                .list("extra_args")
+                .into_iter()
+                .map(|v| v.to_string().trim_matches('"').to_string())
+                .collect(),
+            rules_file,
+
+            reply_max_chars: reply.i64_or("max_chars", 1200).max(0) as usize,
+            strip_markdown: reply.bool_or("strip_markdown", true),
+            no_reply_token: reply.str_or("no_reply_token", "NO_REPLY"),
+            split_token: reply.str_or("split_token", ""),
+            failure_text: reply.str_or(
+                "failure_text",
+                "Something broke on my end. Try again in a minute.",
+            ),
+            typing_placeholder: reply.str_or("typing_placeholder", ""),
+            // The real three-dot bubble. It has no API: it is a side effect of keystrokes landing
+            // in the composer, so holding it up for a long turn means pulsing them while the
+            // harness works. Off by default — each pulse takes the keyboard focus for a moment.
+            typing_indicator: reply.bool_or("typing_indicator", false),
+            typing_interval: reply.f64_or("typing_interval_seconds", 2.5),
+
+            max_replies_per_hour: limits.i64_or("max_replies_per_hour", 40),
+            min_seconds_between_turns: limits.f64_or("min_seconds_between_turns", 3.0),
+            takeover_pause_seconds: limits.f64_or("takeover_pause_minutes", 20.0) * 60.0,
+            pause_operator_thread: limits.bool_or("pause_operator_thread", false),
+            unlisted_notice_seconds: limits.f64_or("unlisted_notice_minutes", 60.0) * 60.0,
+            max_attachment_bytes: limits.i64_or("max_attachment_mb", 12) * 1024 * 1024,
+
+            log_dir,
+            state_dir,
+            log_level: logs.str_or("level", "info"),
+            log_keep_days: logs.i64_or("keep_days", 14),
+
+            applescript_dir: expand(&helpers.str_or(
+                "applescript_dir",
+                &root.join("applescript").to_string_lossy(),
+            )),
+            reaction_binary,
+            app_bundle: expand(&helpers.str_or("app_bundle", "~/Applications/iMessage Bridge.app")),
+            osascript: helpers.str_or("osascript", "/usr/bin/osascript"),
+
+            contacts,
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<()> {
+        require(
+            self.poll_seconds >= 0.2,
+            "poll_seconds must be at least 0.2",
+        )?;
+        require(
+            self.quiet_seconds >= 0.0,
+            "quiet_seconds cannot be negative",
+        )?;
+        require(
+            self.max_messages_per_turn >= 1,
+            "max_messages_per_turn must be at least 1",
+        )?;
+        require(
+            START_MODES.contains(&self.start_mode.as_str()),
+            "start_mode must be new_only or catch_up",
+        )?;
+        require(
+            ACK_METHODS.contains(&self.ack_method.as_str()),
+            &format!("ack.method must be one of {}", ACK_METHODS.join(", ")),
+        )?;
+        require(
+            self.reply_max_chars >= 40,
+            "reply.max_chars must be at least 40",
+        )?;
+        require(
+            self.agent_timeout >= 15,
+            "agent.timeout_seconds must be at least 15",
+        )?;
+        if matches!(self.ack_method.as_str(), "tapback" | "model") {
+            require(
+                TAPBACKS.contains(&self.ack_default.as_str()),
+                &format!(
+                    "ack.default_tapback '{}' is not a tapback",
+                    self.ack_default
+                ),
+            )?;
+        }
+        require(
+            self.ack_pick_timeout >= 2.0,
+            "ack.pick_timeout_seconds must be at least 2",
+        )?;
+        require(
+            self.typing_interval >= 0.5,
+            "reply.typing_interval_seconds must be at least 0.5",
+        )?;
+        require(
+            self.identifier.contains('.')
+                && !self
+                    .identifier
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '/'),
+            "identifier must look like a reverse-DNS id, e.g. com.example.imessage-bridge",
+        )?;
+        Ok(())
+    }
+
+    // -- allowlist ---------------------------------------------------------
+
+    pub fn contact_for(&self, handle: &str, chat_guid: &str) -> Option<&Contact> {
+        self.contacts.iter().find(|contact| {
+            contact.matches(handle) || (!chat_guid.is_empty() && contact.matches_chat(chat_guid))
+        })
+    }
+
+    /// Same match with the chat left out, for CLI arguments that are only ever a handle.
+    pub fn contact_by_handle(&self, handle: &str) -> Option<&Contact> {
+        self.contact_for(handle, "")
+    }
+
+    pub fn operator_contact(&self) -> Option<&Contact> {
+        self.contacts
+            .iter()
+            .find(|contact| contact.enabled && contact.tier == "operator")
+    }
+
+    /// Where to send notices. Falls back to the operator's own 1:1 chat guid.
+    pub fn operator_chat_guids(&self) -> Vec<String> {
+        if let Some(contact) = self.operator_contact() {
+            if !contact.chat_guids.is_empty() {
+                return contact.chat_guids.clone();
+            }
+            if let Some(handle) = contact.handles.first() {
+                return vec![format!(";-;{handle}")];
+            }
+            return Vec::new();
+        }
+        if !self.operator_chat.is_empty() {
+            return vec![self.operator_chat.clone()];
+        }
+        Vec::new()
+    }
+
+    /// The `.env` beside config.json, if any.
+    pub fn env_file(&self) -> String {
+        Path::new(&self.path)
+            .parent()
+            .map(|p| p.join(".env"))
+            .unwrap_or_else(|| PathBuf::from(".env"))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn require(condition: bool, message: &str) -> Result<()> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Error::Config(message.to_string()))
+    }
+}
+
+/// The Application Support folder this install keeps its state in. Derived from the identifier
+/// rather than hard-coded, so two bridges on one Mac do not share a state file.
+fn app_support_name(raw: &Value) -> String {
+    let identifier = raw.str_or("identifier", "local.imessage-bridge");
+    let last = identifier.rsplit('.').next().unwrap_or("imessageBridge");
+    let cleaned: String = last
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { '-' })
+        .collect();
+    let mut chars = cleaned.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => "iMessageBridge".to_string(),
+    }
+}

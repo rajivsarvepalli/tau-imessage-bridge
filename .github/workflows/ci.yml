@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # macOS because the crate drives Messages: the Swift launcher and the tapback helper have to
+    # compile, and `plutil`/`osacompile` guard the AppleScript vocabulary.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      # Warnings are errors here: a stale `mut` in a test is a real defect, and plain `cargo test`
+      # would not notice it.
+      - name: Lints
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Documentation
+        run: cargo doc --no-deps --locked
+
+      # scripts/test.sh exports IBRIDGE_TEST_GUARD=1, so a test that forgets its double fails
+      # instead of reaching Messages or billing a model call.
+      - name: Tests
+        run: ./scripts/test.sh
+
+      - name: Release build
+        run: cargo build --release --locked

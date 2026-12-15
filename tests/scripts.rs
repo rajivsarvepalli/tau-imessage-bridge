@@ -1,0 +1,569 @@
+//! The install scripts must produce something that actually runs, and the helpers they build must
+//! speak the vocabulary the target actually declares.
+//!
+//! A broken launcher is the worst kind of failure here: launchd keeps the job in a crash loop, the
+//! bridge never reads a message, and nothing appears in the bridge's own logs.
+//!
+//! Ported from the Python suite's `tests/test_scripts.py`.
+
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use support::TempDir;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn read(relative: &str) -> String {
+    std::fs::read_to_string(root().join(relative))
+        .unwrap_or_else(|_| panic!("the repo should contain {relative}"))
+}
+
+fn run(program: &str, args: &[&str]) -> (i32, String) {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .unwrap_or_else(|_| panic!("{program} should be runnable"));
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+fn have(program: &str) -> bool {
+    imessage_bridge::paths::which(program).is_some()
+}
+
+/// One heredoc body from a script. Markers must be unique so each can be checked.
+fn heredoc(body: &str, marker: &str) -> String {
+    let open = format!("<<{marker}\n");
+    let start = body
+        .find(&open)
+        .unwrap_or_else(|| panic!("the {marker} heredoc is missing"));
+    let rest = &body[start + open.len()..];
+    let end = rest
+        .find(&format!("\n{marker}\n"))
+        .unwrap_or_else(|| panic!("the {marker} heredoc is not closed"));
+    rest[..end].to_string()
+}
+
+/// What the heredoc becomes once install.sh has substituted its variables.
+fn render(text: &str, home: &str) -> String {
+    let support = format!("{home}/Library/Application Support/iMessageBridge");
+    let out = text
+        .replace("$ROOT", &root().to_string_lossy())
+        .replace("$LABEL", "com.example.imessage-bridge")
+        .replace(
+            "$EXECUTABLE",
+            &format!("{home}/Applications/iMessage Bridge.app/Contents/MacOS/ibridge"),
+        )
+        .replace("$LOGS", &format!("{support}/logs"))
+        .replace("$SUPPORT", &support)
+        .replace("$APP_NAME", "iMessage Bridge")
+        .replace(
+            "$PLIST",
+            &format!("{home}/Library/LaunchAgents/com.example.imessage-bridge.plist"),
+        );
+    // Leave escaped dollars (`\$(id -u)`, which launchd expands, not the script) alone.
+    let protected = out.replace("\\$", "\u{0}");
+    protected.replace("\u{0}", "$")
+}
+
+// -- shell syntax ---------------------------------------------------------
+
+#[test]
+fn the_install_and_uninstall_scripts_parse() {
+    if !have("zsh") {
+        eprintln!("skipped: no zsh on this system");
+        return;
+    }
+    for script in ["scripts/install.sh", "scripts/uninstall.sh"] {
+        let dir = TempDir::new("shell-check");
+        let path = dir.join("check.zsh");
+        std::fs::write(&path, read(script)).expect("copy the script");
+        let (code, output) = run("/bin/zsh", &["-n", &path.to_string_lossy()]);
+        assert_eq!(code, 0, "{script} does not parse:\n{output}");
+    }
+}
+
+#[test]
+fn install_refuses_to_run_without_a_config() {
+    // A fresh clone ships config.example.json, not config.json, and install must say so rather
+    // than load the example's fictional numbers as somebody's allowlist.
+    let install = read("scripts/install.sh");
+    assert!(install.contains("no config.json in"));
+    assert!(install.contains("config.example.json"));
+    assert!(
+        !Path::new(&root().join("config.json")).exists(),
+        "config.json is the operator's own file and must not be committed"
+    );
+}
+
+// -- the helpers compile --------------------------------------------------
+
+#[test]
+fn the_launcher_source_compiles() {
+    // A launcher that will not build means no permissions can ever be granted.
+    let source = root().join("native/ibridge_main.swift");
+    assert!(source.exists());
+    if !have("swiftc") {
+        eprintln!("skipped: no swiftc (xcode-select --install)");
+        return;
+    }
+    let dir = TempDir::new("launcher-build");
+    let out = dir.join("ibridge");
+    let (code, output) = run(
+        "swiftc",
+        &[
+            "-O",
+            "-o",
+            &out.to_string_lossy(),
+            &source.to_string_lossy(),
+        ],
+    );
+    assert_eq!(code, 0, "{output}");
+    let (_, file) = run("file", &[&out.to_string_lossy()]);
+    assert!(file.contains("Mach-O"), "{file}");
+}
+
+#[test]
+fn the_reaction_helper_compiles() {
+    if !have("swiftc") {
+        eprintln!("skipped: no swiftc");
+        return;
+    }
+    let dir = TempDir::new("ibreact-build");
+    let out = dir.join("ibreact");
+    let (code, output) = run(
+        "swiftc",
+        &[
+            "-O",
+            "-o",
+            &out.to_string_lossy(),
+            &root().join("native/ibreact.swift").to_string_lossy(),
+        ],
+    );
+    assert_eq!(code, 0, "{output}");
+}
+
+#[test]
+fn build_react_degrades_when_there_is_no_toolchain() {
+    let script = read("scripts/build-react.sh");
+    assert!(
+        script.contains("swiftc not found"),
+        "reactions must fall back to text rather than break the install"
+    );
+    assert!(script.contains("exit 0"), "and the install continues");
+}
+
+// -- what the installer writes -------------------------------------------
+
+#[test]
+fn the_installer_keeps_the_bundle_identity_stable_across_reinstalls() {
+    // A re-sign drops Automation and Accessibility grants, so it has to be conditional.
+    let install = read("scripts/install.sh");
+    for needle in [
+        "codesign --verify --deep",
+        "need_launcher=0",
+        "launcher unchanged (keeping its code signature",
+        "bridge identity",
+    ] {
+        assert!(
+            install.contains(needle),
+            "missing from install.sh: {needle}"
+        );
+    }
+    assert!(
+        install.contains("!= \"$ROOT\" ]"),
+        "the resource write must sit behind a difference check, not run every time"
+    );
+}
+
+#[test]
+fn the_installer_compiles_a_launcher_instead_of_writing_a_script() {
+    // Attribution is the whole game: a script in that position makes macOS blame the interpreter.
+    let install = read("scripts/install.sh");
+    assert!(install.contains("swiftc -O -o \"$EXECUTABLE\" \"$ROOT/native/ibridge_main.swift\""));
+    assert!(install.contains("file \"$EXECUTABLE\" 2>/dev/null | grep -q \"Mach-O\""));
+    assert!(!install.contains("<<WRAPPER"), "no script launcher");
+    assert!(install.contains("Contents/Resources/bridge-root.txt"));
+    assert!(install.contains("lsregister"));
+    assert!(install.contains("codesign --force --sign - --identifier"));
+}
+
+#[test]
+fn the_identifier_comes_from_config_not_from_the_script() {
+    let install = read("scripts/install.sh");
+    assert!(
+        install.contains("LABEL=$(field identifier)"),
+        "the launchd label is read from config.json, so nothing personal ships in the script"
+    );
+    assert!(
+        !install.contains("com.example.imessage-bridge\"\nLABEL"),
+        "and is not hard-coded"
+    );
+}
+
+#[test]
+fn the_launcher_runs_the_built_binary_and_defaults_to_run() {
+    let source = read("native/ibridge_main.swift");
+    assert!(source.contains("arguments = [\"run\"]"));
+    assert!(source.contains("bin/bridge"));
+    assert!(source.contains("bridge-root"));
+    assert!(
+        !source.contains("python"),
+        "the Rust port must not still exec an interpreter"
+    );
+}
+
+#[test]
+fn the_generated_launchagent_plist_is_valid() {
+    if !have("plutil") {
+        eprintln!("skipped: no plutil");
+        return;
+    }
+    let home = "/Users/tester";
+    let text = render(&heredoc(&read("scripts/install.sh"), "AGENT_PLIST"), home);
+    let dir = TempDir::new("plist");
+    let path = dir.join("agent.plist");
+    std::fs::write(&path, &text).expect("write the plist");
+    let (code, output) = run("plutil", &["-lint", &path.to_string_lossy()]);
+    assert_eq!(code, 0, "{output}");
+    let (code, json) = run(
+        "plutil",
+        &["-convert", "json", "-o", "-", &path.to_string_lossy()],
+    );
+    assert_eq!(code, 0, "{json}");
+    let payload: serde_json::Value = serde_json::from_str(&json).expect("plutil emits json");
+    assert_eq!(payload["Label"], "com.example.imessage-bridge");
+    assert_eq!(payload["KeepAlive"], true);
+    assert_eq!(payload["RunAtLoad"], true);
+    for key in ["StandardOutPath", "StandardErrorPath", "WorkingDirectory"] {
+        let value = payload[key].as_str().unwrap_or_default();
+        assert!(value.starts_with('/'), "{key} must be absolute: {value}");
+        if key != "WorkingDirectory" {
+            assert!(
+                value.starts_with(home),
+                "{key} belongs to the user running the install: {value}"
+            );
+        }
+    }
+    assert!(
+        payload["ProgramArguments"][0]
+            .as_str()
+            .unwrap_or_default()
+            .contains("iMessage Bridge.app/Contents/MacOS/ibridge"),
+        "launchd must run the bundle's launcher, which is what the grants are given to"
+    );
+}
+
+#[test]
+fn the_info_plist_is_valid_and_names_the_bundle() {
+    if !have("plutil") {
+        eprintln!("skipped: no plutil");
+        return;
+    }
+    let text = render(
+        &heredoc(&read("scripts/install.sh"), "PLIST"),
+        "/Users/tester",
+    );
+    let dir = TempDir::new("infoplist");
+    let path = dir.join("Info.plist");
+    std::fs::write(&path, &text).expect("write the plist");
+    let (code, output) = run("plutil", &["-lint", &path.to_string_lossy()]);
+    assert_eq!(code, 0, "{output}");
+    assert!(text.contains("CFBundleIdentifier"));
+}
+
+#[test]
+fn uninstall_targets_everything_install_writes() {
+    let install = read("scripts/install.sh");
+    let uninstall = read("scripts/uninstall.sh");
+    for needle in ["$PLIST", "$APP", "$LABEL"] {
+        assert!(install.contains(needle), "install writes {needle}");
+        assert!(
+            uninstall.contains(needle),
+            "uninstall must remove {needle} too"
+        );
+    }
+    assert!(uninstall.contains("tccutil reset"));
+    assert!(uninstall.contains("--data"));
+    assert!(
+        !uninstall.contains("Library/Messages"),
+        "uninstall must never delete anything from Messages' own store"
+    );
+}
+
+#[test]
+fn the_launcher_path_matches_what_uninstall_deletes() {
+    let install = read("scripts/install.sh");
+    let uninstall = read("scripts/uninstall.sh");
+    assert!(install.contains("APP=\"$HOME/Applications/$APP_NAME.app\""));
+    assert!(install.contains("APP_NAME=\"iMessage Bridge\""));
+    assert!(uninstall.contains("APP=\"$HOME/Applications/$APP_NAME.app\""));
+}
+
+#[test]
+fn the_test_script_forbids_reaching_the_machine() {
+    let script = read("scripts/test.sh");
+    assert!(script.contains("IBRIDGE_TEST_GUARD=1"));
+    assert!(script.contains("IBRIDGE_LOG_STDERR=0"));
+    assert!(script.contains("cargo test"));
+}
+
+// -- AppleScript ----------------------------------------------------------
+
+const NEEDED: [(&str, &[&str]); 2] = [
+    (
+        "applescript/send.applescript",
+        &["send", "chat", "participant", "handle"],
+    ),
+    ("applescript/open.applescript", &["chat", "name"]),
+];
+
+/// Terms that read as if they should work and do not. `guid` is absent from Messages' dictionary:
+/// AppleScript fails it at runtime with "variable guid is not defined" (-2753), which from here
+/// looks exactly like a missing Automation grant. It cost an afternoon; it stays a test.
+const FORBIDDEN: [&str; 4] = [
+    "whose guid",
+    "chat_identifier",
+    "set front of",
+    "is_tapback",
+];
+
+#[test]
+fn every_term_the_scripts_use_is_declared_by_messages() {
+    let sdef_path = "/System/Applications/Messages.app/Contents/Resources/Messages.sdef";
+    let Ok(sdef) = std::fs::read_to_string(sdef_path) else {
+        eprintln!("skipped: no Messages.sdef on this system");
+        return;
+    };
+    for (script, terms) in NEEDED {
+        let body = read(script);
+        for term in terms {
+            assert!(
+                body.contains(term),
+                "{script} does not use {term}, so the pair is out of date"
+            );
+            assert!(
+                sdef.contains(&format!("name=\"{term}\"")),
+                "{term} is not in Messages' dictionary"
+            );
+        }
+    }
+}
+
+#[test]
+fn terms_that_look_right_but_are_not_stay_out() {
+    for (script, _terms) in NEEDED {
+        let body = read(script);
+        for bad in FORBIDDEN {
+            assert!(
+                !body.contains(bad),
+                "{script} uses {bad:?}, which Messages does not define"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_two_scripts_still_compile() {
+    if !have("osacompile") {
+        eprintln!("skipped: no osacompile");
+        return;
+    }
+    let dir = TempDir::new("scpt");
+    for (script, _terms) in NEEDED {
+        let out = dir.join("out.scpt");
+        let (code, output) = run(
+            "osacompile",
+            &[
+                "-o",
+                &out.to_string_lossy(),
+                &root().join(script).to_string_lossy(),
+            ],
+        );
+        assert_eq!(code, 0, "{script}: {output}");
+    }
+}
+
+#[test]
+fn a_broken_script_would_still_be_caught() {
+    // The guard above has to fail on the mistake it exists to catch.
+    assert!("set theChat to (first chat whose guid is \"x\")".contains("whose guid"));
+}
+
+// -- the tapback helper's vocabulary --------------------------------------
+
+#[test]
+fn the_helper_matches_what_the_menu_actually_says() {
+    // Every one of these came from `bridge probe --tree`, which makes the daemon — the one process
+    // holding the Accessibility grant — press a bubble and write out what appeared. The first
+    // version guessed at the menu from the picker's pictures and matched nothing: the items are
+    // named after the symbols, "Thumbs up" rather than "Like".
+    let source = read("native/ibreact.swift");
+    for title in [
+        "Heart",
+        "Thumbs up",
+        "Thumbs down",
+        "Ha ha",
+        "Exclamation mark",
+        "Question mark",
+    ] {
+        assert!(
+            source.contains(title),
+            "the menu says {title:?}, so the helper has to as well"
+        );
+    }
+}
+
+#[test]
+fn bubbles_are_read_from_the_transcript_not_the_sidebar() {
+    // Sidebar rows look like bubbles to a role-and-text search and press into the wrong menu.
+    let source = read("native/ibreact.swift");
+    assert!(source.contains("TranscriptCollectionView"));
+    assert!(source.contains("guard let scope = transcript(in: app) else"));
+}
+
+#[test]
+fn the_menu_search_skips_the_menu_bar() {
+    // A menu bar's submenu is in the tree while closed, and was read as an empty context menu.
+    let source = read("native/ibreact.swift");
+    assert!(source.contains("role(of: node) == \"AXMenuBar\""));
+    assert!(source.contains("!underMenuBar(element)"));
+}
+
+#[test]
+fn rows_are_kept_alongside_balloons() {
+    // Messages does not always realize a balloon for the newest bubble, so filtering the candidate
+    // list down to balloons made a message that was on screen read as absent.
+    let source = read("native/ibreact.swift");
+    assert!(!source.contains("balloons.isEmpty ? found : balloons"));
+}
+
+#[test]
+fn a_clipped_label_still_matches() {
+    // Messages truncates a long bubble's accessibility label, so the whole needle is not reliably
+    // present. The needle has to be shortened rather than the message ignored.
+    assert!(read("native/ibreact.swift").contains("for limit in [40, 28, 20, 12]"));
+}
+
+// -- nothing personal ships ----------------------------------------------
+
+#[test]
+fn the_shipped_tree_carries_no_local_identity() {
+    // The published tree is generic by construction: whoever installs it brings their own config.
+    // These are the shapes a personal value takes when it escapes, checked rather than remembered:
+    // the machine's username, a home path, an address that is not an example one, and a phone
+    // number outside the ranges reserved for documentation.
+    let user = std::env::var("USER").unwrap_or_default();
+    let email = regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap();
+    let home = regex::Regex::new(r"/Users/[A-Za-z0-9._-]+").unwrap();
+    // A repository URL naming its own owner is public information, not a leak, so that shape is
+    // removed before the username scan. Everything else about the machine has to stay out.
+    let github = regex::Regex::new(r"https://github\.com/[A-Za-z0-9._-]+").unwrap();
+    let mut offenders: Vec<String> = Vec::new();
+    for (name, original) in walk(&root()) {
+        let text = github.replace_all(&original, "https://github.com/OWNER");
+        let text = text.as_ref();
+        if !user.is_empty() && text.contains(&user) {
+            offenders.push(format!("{name}: username"));
+        }
+        for path in home.find_iter(&text) {
+            if path.as_str() != "/Users/tester" {
+                offenders.push(format!("{name}: {}", path.as_str()));
+            }
+        }
+        for digits in digit_runs(&text) {
+            if !example_number(&digits) {
+                offenders.push(format!("{name}: digits {digits}"));
+            }
+        }
+        for address in email.find_iter(&text) {
+            if !address.as_str().to_lowercase().ends_with("example.com") {
+                offenders.push(format!("{name}: {}", address.as_str()));
+            }
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "the tree carries local identity, and it must not:\n{}",
+        offenders.join("\n")
+    );
+}
+
+/// Runs of ten or more digits, which is what a real phone number looks like once punctuation is
+/// stripped. Anything shorter is a timestamp or a version.
+fn digit_runs(text: &str) -> Vec<String> {
+    let mut runs = Vec::new();
+    let mut current = String::new();
+    for ch in text.chars().chain(std::iter::once(' ')) {
+        if ch.is_ascii_digit() {
+            current.push(ch);
+        } else {
+            if current.len() >= 10 {
+                runs.push(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+    }
+    runs
+}
+
+/// Documentation ranges: `555` in the middle, and the all-zeros / test blocks this suite uses.
+fn example_number(digits: &str) -> bool {
+    // Drop a country code first: `+15551234567` is the NANP number 555-123-4567.
+    let national = if digits.len() == 11 && digits.starts_with('1') {
+        &digits[1..]
+    } else {
+        digits
+    };
+    let tail = &national[national.len().saturating_sub(10)..];
+    // 555 in the middle three is the range set aside for documentation; 000/111 are what this
+    // suite's fixtures use, and a bare ten digits in this band is a unix timestamp.
+    if tail.get(3..6) == Some("555")
+        || tail.starts_with("555")
+        || tail.starts_with("000")
+        || tail.starts_with("111")
+    {
+        return true;
+    }
+    if tail.chars().all(|c| c == '0' || c == '1') {
+        return true;
+    }
+    match tail.parse::<i64>() {
+        Ok(value) => (1_000_000_000..2_200_000_000).contains(&value),
+        Err(_) => false,
+    }
+}
+
+/// Every text file in the tree, skipping build output and git internals.
+fn walk(dir: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        if ["target", ".git", "node_modules", "state", "logs", "work"].contains(&name.as_str()) {
+            continue;
+        }
+        if path.is_dir() {
+            out.extend(walk(&path));
+            continue;
+        }
+        // Skip the build output and this file itself: it names the patterns being avoided.
+        if name == "ibreact" || name == "bridge" || name == "scripts.rs" || name == "Cargo.lock" {
+            continue;
+        }
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            out.push((path.to_string_lossy().into_owned(), text));
+        }
+    }
+    out
+}
