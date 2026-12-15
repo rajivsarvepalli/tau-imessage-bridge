@@ -303,6 +303,29 @@ test — or a different transport — can record instead of sending. `agent::Har
 call. The suite is built entirely on those two: 304 tests, no Messages, no model, no network, and an
 `IBRIDGE_TEST_GUARD` that makes any accidental spawn fail in milliseconds instead of an hour later.
 
+## Updating
+
+Once installed, updating is one command:
+
+```sh
+scripts/update.sh              # rebuild this checkout and restart the service
+scripts/update.sh --pull       # git pull --ff-only first
+scripts/update.sh --test       # run the suite before deploying
+```
+
+It builds the release binary, drops it at `bin/bridge` (which is what the bundle's launcher execs),
+rebuilds the tapback helper if its source moved, restarts the job with `launchctl kickstart -k`, waits
+for a pid, and prints `status` plus the last few log lines. Takes about fifteen seconds.
+
+The bundle itself is deliberately left alone. macOS granted Full Disk Access, Automation and
+Accessibility to `iMessage Bridge.app`, and re-signing it changes the code identity — which silently
+invalidates every one of those grants and looks exactly like the new build broke Messages. If the
+identity has moved anyway (after a full `scripts/install.sh`, for instance) the updater says so instead
+of letting you debug permissions in silence.
+
+After `git pull`, `scripts/update.sh --pull --test` is the whole deploy. Roll back with
+`scripts/install.sh` from the previous checkout, or `scripts/uninstall.sh` to stop it entirely.
+
 ## Removing it
 
 ```sh

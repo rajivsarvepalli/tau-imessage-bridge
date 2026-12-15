@@ -80,7 +80,11 @@ fn the_install_and_uninstall_scripts_parse() {
         eprintln!("skipped: no zsh on this system");
         return;
     }
-    for script in ["scripts/install.sh", "scripts/uninstall.sh"] {
+    for script in [
+        "scripts/install.sh",
+        "scripts/uninstall.sh",
+        "scripts/update.sh",
+    ] {
         let dir = TempDir::new("shell-check");
         let path = dir.join("check.zsh");
         std::fs::write(&path, read(script)).expect("copy the script");
@@ -96,9 +100,22 @@ fn install_refuses_to_run_without_a_config() {
     let install = read("scripts/install.sh");
     assert!(install.contains("no config.json in"));
     assert!(install.contains("config.example.json"));
+    // The repo must never carry one. A working tree that *has* a config.json is the installed case
+    // — scripts/install.sh requires it — so the check is "not committed", not "does not exist".
+    let (code, _) = run(
+        "git",
+        &[
+            root().to_str().unwrap(),
+            "ls-files",
+            "--error-unmatch",
+            "config.json",
+        ],
+    );
+    assert_ne!(code, 0, "config.json must not be tracked");
+    let gitignore = read(".gitignore");
     assert!(
-        !Path::new(&root().join("config.json")).exists(),
-        "config.json is the operator's own file and must not be committed"
+        gitignore.contains("config.json"),
+        "and it must be ignored, so a local install cannot be committed by accident"
     );
 }
 
@@ -557,22 +574,28 @@ fn example_number(digits: &str) -> bool {
 
 /// Every text file in the tree, skipping build output and git internals.
 fn walk(dir: &Path) -> Vec<(String, String)> {
+    // "The shipped tree" means what the remote will carry, which is exactly what git would add:
+    // tracked files plus untracked ones that are not ignored. Walking the directory instead would
+    // read the operator's own config.json — real handles, a real phone number — and report it as a
+    // leak in the shipped code, or worse, shrug and pass.
+    let (code, listing) = run(
+        "git",
+        &[
+            dir.to_str().unwrap(),
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ],
+    );
     let mut out = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    if code != 0 {
         return out;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if ["target", ".git", "node_modules", "state", "logs", "work"].contains(&name.as_str()) {
-            continue;
-        }
-        if path.is_dir() {
-            out.extend(walk(&path));
-            continue;
-        }
+    }
+    for line in listing.lines() {
+        let path = dir.join(line);
         // Skip the build output and this file itself: it names the patterns being avoided.
-        if name == "ibreact" || name == "bridge" || name == "scripts.rs" || name == "Cargo.lock" {
+        if path.file_name().map(|n| n == "scripts.rs").unwrap_or(false) {
             continue;
         }
         if let Ok(text) = std::fs::read_to_string(&path) {
@@ -618,5 +641,68 @@ fn the_uninstall_script_says_where_the_working_directories_are() {
     assert!(
         text.contains("the OS reclaims them") || text.contains("the OS cleans this"),
         "it says why they are left alone"
+    );
+}
+
+#[test]
+fn update_refuses_to_guess_a_configuration() {
+    // The updater restarts a live service. Doing that with no config.json — or with the fictional
+    // numbers in config.example.json — would put a half-configured bridge in front of real people.
+    let update = read("scripts/update.sh");
+    assert!(
+        update.contains("no config.json in"),
+        "it says what is missing and stops"
+    );
+    assert!(
+        update.contains("exit 1"),
+        "and it exits rather than falling through to the restart"
+    );
+    assert!(
+        !update.contains("config.example.json\""),
+        "it never falls back to the example config"
+    );
+}
+
+#[test]
+fn update_leaves_the_bundle_and_its_signature_alone() {
+    // The whole point of the fast path: the bundle is what macOS granted permissions to. Re-signing
+    // it changes the code identity, and a changed identity silently invalidates Full Disk Access,
+    // Automation and Accessibility — which reads as "the new build broke Messages".
+    let update = read("scripts/update.sh");
+    assert!(
+        !update.contains("codesign --force"),
+        "update must not re-sign"
+    );
+    assert!(
+        !update.contains("Info.plist"),
+        "update must not rewrite the bundle"
+    );
+    assert!(
+        update.contains("launchctl kickstart -k"),
+        "the job is restarted in place, not booted out and back in"
+    );
+    assert!(
+        update.contains("identity.txt"),
+        "but it still notices if the identity moved anyway, and says so"
+    );
+}
+
+#[test]
+fn update_proves_the_service_came_back() {
+    // A restart that quietly leaves the job dead is how an update turns into "the bridge stopped
+    // answering" discovered two hours later.
+    let update = read("scripts/update.sh");
+    assert!(
+        update.contains("launchctl print"),
+        "it checks the job is running"
+    );
+    assert!(
+        update.contains("did not come back"),
+        "and it fails loudly when it is not"
+    );
+    assert!(update.contains("logs -n"), "it prints the tail of the log");
+    assert!(
+        update.contains("Roll back"),
+        "and it says how to undo the whole thing"
     );
 }

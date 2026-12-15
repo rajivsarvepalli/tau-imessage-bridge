@@ -5,5 +5,7 @@ state/
 logs/
 work/
 bin/ibreact
+/bin/bridge
+rules/imessage-*.md
 .DS_Store
 *.corrupt-*
