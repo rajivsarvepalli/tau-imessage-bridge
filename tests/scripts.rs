@@ -456,24 +456,38 @@ fn a_clipped_label_still_matches() {
 #[test]
 fn the_shipped_tree_carries_no_local_identity() {
     // The published tree is generic by construction: whoever installs it brings their own config.
-    // These are the shapes a personal value takes when it escapes, checked rather than remembered:
-    // the machine's username, a home path, an address that is not an example one, and a phone
-    // number outside the ranges reserved for documentation.
+    // These are the shapes personal data takes when it escapes. The username is only checked in an
+    // identity position — a home path or an address — because the machine's account name may well
+    // be an ordinary English word: GitHub's runners log in as `runner`, and this crate talks about
+    // process runners constantly.
     let user = std::env::var("USER").unwrap_or_default();
+    let identity_shapes: Vec<String> = if user.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            format!("/Users/{user}"),
+            format!("/home/{user}"),
+            format!("{user}@"),
+            format!("{user} <"),
+        ]
+    };
     let email = regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}").unwrap();
     let home = regex::Regex::new(r"/Users/[A-Za-z0-9._-]+").unwrap();
-    // A repository URL naming its own owner is public information, not a leak, so that shape is
-    // removed before the username scan. Everything else about the machine has to stay out.
+    // A repository URL naming its own owner is public information, not a leak.
     let github = regex::Regex::new(r"https://github\.com/[A-Za-z0-9._-]+").unwrap();
     let mut offenders: Vec<String> = Vec::new();
     for (name, original) in walk(&root()) {
         let text = github.replace_all(&original, "https://github.com/OWNER");
         let text = text.as_ref();
-        if !user.is_empty() && text.contains(&user) {
-            offenders.push(format!("{name}: username"));
+        for shape in &identity_shapes {
+            if text.contains(shape.as_str()) {
+                offenders.push(format!("{name}: {shape}"));
+            }
         }
         for path in home.find_iter(text) {
-            if path.as_str() != "/Users/tester" {
+            // `/Users/tester` is the fixture install.sh tests render against, and `/Users/runner`
+            // is GitHub's own CI account.
+            if !matches!(path.as_str(), "/Users/tester" | "/Users/runner") {
                 offenders.push(format!("{name}: {}", path.as_str()));
             }
         }
