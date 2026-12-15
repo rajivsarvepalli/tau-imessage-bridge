@@ -21,6 +21,8 @@
     "method": "model",
     "pick_timeout_seconds": 30,
     "pick_thinking": "off",
+    "plan": true,
+    "plan_max_chars": 120,
     "default_tapback": "like",
     "fallback_text": "",
     "rules": [

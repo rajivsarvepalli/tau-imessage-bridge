@@ -124,6 +124,7 @@ Sections, with defaults:
 | `ack.default_tapback` | `like` | one of `love like dislike laugh emphasize question` |
 | `ack.rules` | `[]` | `{"tapback": "laugh", "when": "funny"}` or `{"tapback": "love", "pattern": "^lmao"}` |
 | `ack.pick_timeout_seconds`, `ack.pick_thinking` | `30`, `off` | bounds the picker call so a slow model cannot stall the loop |
+| `ack.plan`, `ack.plan_max_chars` | `true`, `120` | send a "doing this now" line with the tapback, before the work (needs `method: model`) |
 | `ack.mark_read`, `ack.immediate` | `true`, `true` | open the thread so Messages sends the receipt; react on first sight |
 | `agent.binary` | `tau` | name on `PATH` or an absolute path |
 | `agent.model`, `agent.thinking` | unset | passed straight through as `--model` / `--thinking` |
@@ -174,7 +175,27 @@ tau -p --mode text --cwd <work_root>/<contact> -c \
   out of time, and both are reported in full only to the operator. A trusted contact gets the
   polite line, because a fault in your harness is not their problem.
 
-The picker, run before the turn and separately:
+### Plan, then outcome
+
+Long work should not look like silence. Before the turn starts, one short call answers two things at
+once — the tapback, and, only when the message asks for real work, a single line saying what is about
+to happen:
+
+```
+love
+Rebuilding the site now.
+```
+
+The tapback goes on their message, the sentence goes as its own bubble, and then the model works.
+When it finishes, the prompt it is given carries `plan already sent to them: "Rebuilding the site
+now."` and an instruction not to restate it, so the answer is the outcome: what happened, and the one
+link or path that matters. Nothing in between can reach them, and the rules say so.
+
+Switch it off with `"ack": { "plan": false }`; the tapback stays. It needs `ack.method = "model"`,
+because the regex read cannot say what the harness is about to do. A plan counts against
+`limits.max_replies_per_hour` like any other message.
+
+The picker call itself, unchanged in shape:
 
 ```sh
 tau -p --mode text --no-session --no-tools --no-skills --no-context-files --no-approve \
