@@ -472,17 +472,17 @@ fn the_shipped_tree_carries_no_local_identity() {
         if !user.is_empty() && text.contains(&user) {
             offenders.push(format!("{name}: username"));
         }
-        for path in home.find_iter(&text) {
+        for path in home.find_iter(text) {
             if path.as_str() != "/Users/tester" {
                 offenders.push(format!("{name}: {}", path.as_str()));
             }
         }
-        for digits in digit_runs(&text) {
+        for digits in digit_runs(text) {
             if !example_number(&digits) {
                 offenders.push(format!("{name}: digits {digits}"));
             }
         }
-        for address in email.find_iter(&text) {
+        for address in email.find_iter(text) {
             if !address.as_str().to_lowercase().ends_with("example.com") {
                 offenders.push(format!("{name}: {}", address.as_str()));
             }
