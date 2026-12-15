@@ -706,3 +706,23 @@ fn update_proves_the_service_came_back() {
         "and it says how to undo the whole thing"
     );
 }
+
+#[test]
+fn update_names_the_permission_it_lost() {
+    // The one failure mode an update actually has: the code identity moved, macOS dropped the
+    // grants, and the daemon comes back alive and blind. Saying "it is running" there is a lie by
+    // omission, so the script reads status and points at the switch to flip.
+    let update = read("scripts/update.sh");
+    assert!(
+        update.contains("chat.db BLOCKED"),
+        "it notices the daemon is blind"
+    );
+    assert!(
+        update.contains("Full Disk Access"),
+        "and names the grant that went stale"
+    );
+    assert!(
+        update.contains("kickstart"),
+        "and the restart that picks the grant up"
+    );
+}

@@ -323,7 +323,17 @@ invalidates every one of those grants and looks exactly like the new build broke
 identity has moved anyway (after a full `scripts/install.sh`, for instance) the updater says so instead
 of letting you debug permissions in silence.
 
-After `git pull`, `scripts/update.sh --pull --test` is the whole deploy. Roll back with
+After `git pull`, `scripts/update.sh --pull --test` is the whole deploy.
+
+One exception: the first time the bundle is built from a different checkout, its launcher binary is
+recompiled, the code identity moves, and macOS drops the grants that identity carried. `scripts/install.sh`
+says so when it happens, `scripts/update.sh` says so afterwards if it is still true, and the fix is
+System Settings → Full Disk Access → re-enable "iMessage Bridge", then `launchctl kickstart -k
+gui/$(id -u)/<label>`. Subsequent updates never touch the bundle, so it is a once-per-machine event.
+
+The service installs disarmed: it will not answer anything until `bin/bridge resume`.
+
+Roll back with
 `scripts/install.sh` from the previous checkout, or `scripts/uninstall.sh` to stop it entirely.
 
 ## Removing it

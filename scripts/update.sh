@@ -166,8 +166,21 @@ if [[ -z "$pid" ]]; then
   exit 1
 fi
 
-"$BRIDGE" status | head -6
+# `status` is a read-only name in zsh.
+running=$("$BRIDGE" status | cat)
+print "$running" | head -6
 print "pid: $pid"
+if grep -q "chat.db BLOCKED" <<< "$running"; then
+  print ""
+  print "!! The daemon cannot read chat.db, so no messages are arriving. That is a permission, not a"
+  print "!! bug: the bundle's code identity moved and macOS dropped its grants with it."
+  print "!!   1. System Settings > Privacy & Security > Full Disk Access: turn \"iMessage Bridge\" on"
+  print "!!      (add it from $APP if the entry is gone)"
+  print "!!   2. launchctl kickstart -k gui/$(id -u)/$LABEL"
+  print "!!   3. bin/bridge doctor -x"
+  print "!! Automation (replies) and Accessibility (tapbacks) prompt on first use; re-run"
+  print "!! bin/bridge grant if a prompt never appears."
+fi
 print ""
 "$BRIDGE" logs -n 5 2>/dev/null || true
 if [[ "$BEFORE" != "$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)" ]]; then
