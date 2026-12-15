@@ -714,10 +714,10 @@ fn a_short_answer_stays_one_bubble() {
 fn the_composer_is_pulsed_while_the_harness_works() {
     let mut h = Harness::new(json!({"reply": {"typing_indicator": true}}));
     h.rebuild(options(false, true, ""));
+    // The turn has to outlive a pulse for this to mean anything, so the fake actually works for a
+    // moment. An instant canned reply made this a race: the ticker usually won, sometimes did not.
+    h.agent.set_delay(600);
     h.inbound("what is the weather");
-    // The turn has to outlive a pulse for this to mean anything, so make it slow.
-    let delivery = Arc::clone(&h.delivery);
-    let _ = &delivery;
     h.poll();
     assert!(
         *h.delivery.typing_pulses.lock().unwrap() > 0,
@@ -730,6 +730,7 @@ fn the_composer_is_pulsed_while_the_harness_works() {
 fn a_refused_composer_is_left_alone() {
     let mut h = Harness::new(json!({"reply": {"typing_indicator": true}}));
     h.rebuild(options(false, true, ""));
+    h.agent.set_delay(400);
     h.inbound("hi");
     h.poll();
     let event = h.last_event("typing_indicator");
