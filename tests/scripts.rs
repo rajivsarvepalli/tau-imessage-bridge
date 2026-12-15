@@ -726,3 +726,30 @@ fn update_names_the_permission_it_lost() {
         "and the restart that picks the grant up"
     );
 }
+
+#[test]
+fn the_helper_does_not_mistake_a_read_receipt_for_the_newest_message() {
+    // `--tree` showed what was really happening: the newest text-bearing element in the transcript was
+    // the "Read 11:22 AM" receipt under the last bubble, so every tapback pressed the receipt and came
+    // back "the menu on the row has no like" — a diagnosis that points at Accessibility, which was
+    // fine all along.
+    let helper = read("native/ibreact.swift");
+    assert!(
+        helper.contains("func isTranscriptChrome"),
+        "receipts, delivery notes and day dividers are excluded"
+    );
+    assert!(
+        helper.contains("!isTranscriptChrome(element, text)"),
+        "and the exclusion is applied where bubbles are collected"
+    );
+    assert!(
+        helper.contains("hasBalloon"),
+        "a row holding a balloon is a message, whatever its label says"
+    );
+    // The receiver-activation the same session needed: with Messages in the background,
+    // AXShowMenu on a row answers with the application menu.
+    assert!(
+        helper.contains("func focus("),
+        "Messages is brought forward before anything is pressed"
+    );
+}

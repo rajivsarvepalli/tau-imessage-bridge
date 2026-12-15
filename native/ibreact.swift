@@ -175,6 +175,47 @@ func underMenuBar(_ element: AXUIElement) -> Bool {
     return false
 }
 
+/// The marks Messages wraps a receipt in, plus ordinary whitespace.
+let directionalMarks = CharacterSet(charactersIn: "\u{200E}\u{200F}\u{2066}\u{2067} \t\n")
+
+/// True if this element or something under it is a message balloon.
+func hasBalloon(_ element: AXUIElement) -> Bool {
+    var hit = false
+    _ = walk(element) { node, _ in
+        if identifier(of: node).localizedCaseInsensitiveContains("balloon") { hit = true; return false }
+        return true
+    }
+    return hit
+}
+
+/// Lines the transcript shows *about* messages — the read receipt, delivery notes, day dividers —
+/// rather than being one.
+///
+/// They sit under the last real bubble, so sorting by y makes one of them the "newest message", and a
+/// press on a receipt raises a menu with no tapbacks in it. Every reaction then fails as "the menu on
+/// the row has no like", which reads like a broken grant and is really a mis-picked target.
+func isTranscriptChrome(_ element: AXUIElement, _ text: String) -> Bool {
+    guard role(of: element) == "AXStaticText" else { return false }
+    if hasBalloon(element) { return false }
+    let trimmed = text.trimmingCharacters(in: directionalMarks)
+    let lower = trimmed.lowercased()
+    let receipts = ["read ", "delivered", "edited ", "deleted ", "unsent", "revoked", "typing",
+                    "today", "yesterday", "loading", "sent ", "received ", "missed audio call",
+                    "face time", "named the group", "changed the photo", "you added", "you removed"]
+    if receipts.contains(where: { lower.hasPrefix($0) }) { return true }
+    // Day and time dividers. Anchored and whole, so a message that happens to read "1234" or
+    // "read this later" is not silently dropped.
+    let shapes = [
+        "^[\\p{Alphabetic}{3,9} ]?\\d{1,2}:\\d{2} ?([AP]M)?$",
+        "^\\p{Alphabetic}{3,9} \\d{1,2}, \\d{1,2}:\\d{2}",
+        "^\\d{1,2}/\\d{1,2}/\\d{2,4}( \\d{1,2}:\\d{2} ?([AP]M)?)?$",
+    ]
+    for shape in shapes where trimmed.range(of: shape, options: .regularExpression) != nil {
+        return true
+    }
+    return false
+}
+
 func bubbles(in app: AXUIElement) -> [Bubble] {
     guard let scope = transcript(in: app) else {
         // No transcript on screen: either no thread is open or Messages renamed its view. Empty
@@ -186,7 +227,7 @@ func bubbles(in app: AXUIElement) -> [Bubble] {
         let kind = role(of: element)
         guard ["AXStaticText", "AXTextArea", "AXGroup", "AXButton"].contains(kind) else { return true }
         let text = label(of: element)
-        if text.count > 0 && text.count < 4000 {
+        if text.count > 0 && text.count < 4000 && !isTranscriptChrome(element, text) {
             let point = position(element) ?? .zero
             found.append(Bubble(element: element, text: text, y: point.y))
         }
@@ -489,6 +530,23 @@ func tree() -> Int32 {
     return 0
 }
 
+/// Make Messages the frontmost app with its first window raised, and say whether it took.
+///
+/// Setting `AXFrontmost` alone is not enough since macOS began restricting focus changes, so this
+/// asks LaunchServices as well and then *reads the attribute back*: a tapback failure with Messages
+/// in the background reads as "the row's menu has no like", which is a misleading thing to tell
+/// somebody who has granted Accessibility correctly.
+func focus(_ running: NSRunningApplication, _ app: AXUIElement) -> Bool {
+    _ = running.activate(options: [.activateAllWindows])
+    AXUIElementSetAttributeValue(app, "AXFrontmost" as CFString, kCFBooleanTrue)
+    if let window = windows(of: app).first {
+        _ = perform(window, "AXRaise")
+    }
+    usleep(400_000)
+    let frontmost = (attr(app, "AXFrontmost") as? Bool) ?? false
+    return frontmost || running.isActive
+}
+
 func react(name: String, needle: String?) -> Int32 {
     guard let aliases = tapbackNames[name.lowercased()] else {
         print("unknown tapback \(name); expected one of \(tapbackNames.keys.sorted().joined(separator: ", "))")
@@ -498,7 +556,7 @@ func react(name: String, needle: String?) -> Int32 {
         print("not trusted: grant Accessibility, then retry")
         return 3
     }
-    guard let (_, app) = messagesApplication() else { return 4 }
+    guard let (running, app) = messagesApplication() else { return 4 }
 
     var candidates = bubbles(in: app)
     if let needle = needle, !needle.isEmpty {
@@ -526,6 +584,12 @@ func react(name: String, needle: String?) -> Int32 {
         print("no bubbles on screen to react to")
         return 2
     }
+    // Bring Messages forward before touching anything. When the app is in the background,
+    // `AXShowMenu` on a transcript row answers with the *application* menu — About Messages,
+    // Settings, Services — and every tapback then reads as "the menu on the row has no like".
+    // The pointer click would also just activate the window instead of pressing the bubble.
+    // Focus is the price of a tapback; there is no API for the reaction strip without it.
+    let focused = focus(running, app)
     _ = perform(target.element, "AXScrollToVisible")
     let scope = transcript(in: app)
     guard let anchor = scope.flatMap({ row(for: target.element, in: $0) }) ?? menuTarget(for: target.element, app: app) else {
@@ -574,6 +638,9 @@ func react(name: String, needle: String?) -> Int32 {
         notes.append("nothing offering \(name) appeared when the row was pressed")
     }
     dismissMenus(in: app)
+    if !focused {
+        notes.append("Messages would not come forward, so its rows have no menus of their own")
+    }
     print("\(notes.joined(separator: "; "))\n\(outlines(in: app))")
     return 2
 }
