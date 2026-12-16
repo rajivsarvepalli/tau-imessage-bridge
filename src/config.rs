@@ -304,6 +304,19 @@ pub fn slugify(text: &str) -> String {
     }
 }
 
+/// The environment entry a child process needs to find the config the daemon is using, or `None`
+/// when the operator set `IBRIDGE_CONFIG` themselves (theirs wins, and the daemon already loaded it
+/// to get here).
+///
+/// A function rather than a side effect in the loader, so the precedence is testable without mutating
+/// the environment of a test binary that is running other tests in parallel.
+pub fn child_config_env(config: &Config, current: Option<String>) -> Option<(String, String)> {
+    if current.is_some_and(|value| !value.trim().is_empty()) {
+        return None;
+    }
+    Some(("IBRIDGE_CONFIG".to_string(), config.path.clone()))
+}
+
 /// Read `KEY=VALUE` lines into the environment, without overriding what is already set.
 ///
 /// launchd hands a job a bare environment, so provider keys exported from a shell rc never
@@ -433,6 +446,9 @@ pub struct Config {
     pub task_update_minutes: f64,
     /// …and stop after this many, so a task that never comes back cannot text forever.
     pub task_max_updates: usize,
+    /// How many scheduled sends may be pending at once. A reminder is cheap; two hundred is a
+    /// different kind of bridge, and usually a bug in whatever is writing them.
+    pub schedule_max_active: usize,
     /// What the operator texts to call a task off, whole message, tier=operator only.
     pub stop_words: Vec<String>,
     /// What goes back when a task is called off. Said out loud because silence after "stop" reads
@@ -777,6 +793,7 @@ impl Config {
             typing_interval: reply.f64_or("typing_interval_seconds", 2.5),
 
             task_concurrency: task.i64_or("concurrency", 2).clamp(1, 4) as usize,
+            schedule_max_active: task.i64_or("max_scheduled", 25).clamp(1, 200) as usize,
             task_update_minutes: task.f64_or("update_minutes", 120.0),
             task_max_updates: task.i64_or("max_updates", 6).max(0) as usize,
             stopped_text: task.str_or(
@@ -1006,6 +1023,19 @@ impl Config {
         self.contacts
             .iter()
             .find(|contact| contact.enabled && contact.tier == "operator")
+    }
+
+    /// Can the state directory be created and written? A schedule that only this process can see is
+    /// worse than an error now: the daemon reads `state.json` on its next poll, and if it cannot get
+    /// to the same file, the reminder will simply never arrive.
+    pub fn state_dir_is_writable(&self) -> bool {
+        if std::fs::create_dir_all(&self.state_dir).is_err() {
+            return false;
+        }
+        let probe = Path::new(&self.state_dir).join(".write");
+        std::fs::write(&probe, "x")
+            .and_then(|_| std::fs::remove_file(&probe))
+            .is_ok()
     }
 
     /// Where to send notices. Falls back to the operator's own 1:1 chat guid.

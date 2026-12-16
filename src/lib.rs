@@ -13,6 +13,7 @@
 //! - [`react`] — which tapback fits a message.
 //! - [`send`] — outbound text and tapbacks, through Messages.
 //! - [`workspace`] — the per-thread working directories under `agent.work_root`.
+//! - [`schedule`] — scheduled outbound turns: the bridge starting a conversation.
 //! - [`daemon::Bridge`] — the poll loop that ties it together.
 //!
 //! Everything operator-specific lives in `config.json` and the rules file, so the crate
@@ -32,6 +33,7 @@ pub mod media;
 pub mod paths;
 pub mod probe;
 pub mod react;
+pub mod schedule;
 pub mod send;
 pub mod state;
 pub mod workspace;

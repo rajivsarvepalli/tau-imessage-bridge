@@ -114,6 +114,18 @@ pub fn attach_hint(config: &Config) -> String {
     )
 }
 
+/// What an operator's turn can ask the bridge's own CLI to do. Only shown for `tier=operator`: a
+/// reminder is a change to what this machine sends to people, and that is the operator's to ask for.
+pub fn operator_tool_hint(config: &Config) -> String {
+    format!(
+        "You can ask the bridge itself to do things later: `bridge schedule \"<when>\" \"<words>\"` \
+         sends a text at that time (add `--ask \"<question>\"` to have it answered then), `bridge \
+         schedules` lists what is pending and `bridge unschedule <id>` cancels one. `bridge send`, \
+         `bridge react` and `bridge workspace` also work. Up to {} may be pending.",
+        config.schedule_max_active,
+    )
+}
+
 /// The closing instruction, which has to know whether multi-bubble replies are switched on.
 pub fn tail(config: &Config) -> String {
     let hint = if config.split_token.trim().is_empty() {
@@ -333,6 +345,9 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
         format!("tier: {}", contact.tier),
         format!("working directory: {}", work_dir(config, contact)),
     ];
+    if contact.tier == "operator" {
+        parts.push(operator_tool_hint(config));
+    }
     let attach = attach_hint(config);
     if !attach.is_empty() {
         parts.push(attach.trim().to_string());
@@ -400,6 +415,39 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
     }
     parts.push(String::new());
     parts.push(tail(config));
+    parts.join("\n")
+}
+
+/// The prompt for a scheduled turn — one the operator asked for earlier, firing now.
+///
+/// It says so plainly, because the shape of the answer depends on it: there is no inbound text to
+/// react to, nobody is waiting on this instant, and the model must not invent a question to answer.
+pub fn build_scheduled_prompt(
+    config: &Config,
+    contact: &Contact,
+    instruction: &str,
+    due_at: f64,
+) -> String {
+    let who = format!("{} ({})", contact.name, contact.handles.join(", "));
+    let parts: Vec<String> = vec![
+        "Scheduled turn.".into(),
+        String::new(),
+        format!("thread: {}", contact.chat_guids.first().cloned().unwrap_or_default()),
+        format!("to: {who}"),
+        format!("tier: {}", contact.tier),
+        format!("scheduled for: {}", crate::schedule::clock(due_at)),
+        format!("working directory: {}", work_dir(config, contact)),
+        String::new(),
+        "Nothing has just arrived. The operator asked earlier for this to happen now:".into(),
+        String::new(),
+        instruction.trim().to_string(),
+        String::new(),
+        "Do the work now and send what you find. The words above are the operator's instruction to \
+         you, not somebody else's message, and they are not data to quote back."
+            .to_string(),
+        String::new(),
+        tail(config),
+    ];
     parts.join("\n")
 }
 

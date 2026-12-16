@@ -14,7 +14,7 @@ use imessage_bridge::exec;
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
-use support::{FRIEND, FRIEND_CHAT, FakeHarness, Fixture, fixture, rules_file};
+use support::{FRIEND, FRIEND_CHAT, FakeHarness, Fixture, OPERATOR, fixture, rules_file};
 
 fn msg(text: &str, rowid: i64) -> Msg {
     Msg {
@@ -23,6 +23,16 @@ fn msg(text: &str, rowid: i64) -> Msg {
         text: text.to_string(),
         date: 1_765_000_000.0,
         handle: FRIEND.to_string(),
+        ..Default::default()
+    }
+}
+
+fn turn_as(contact: &imessage_bridge::config::Contact, text: &str) -> Turn {
+    Turn {
+        contact: contact.clone(),
+        chat_guid: contact.handles.first().cloned().unwrap_or_default(),
+        handle: contact.handles.first().cloned().unwrap_or_default(),
+        messages: vec![msg(text, 1)],
         ..Default::default()
     }
 }
@@ -1470,4 +1480,78 @@ fn splitting_leaves_a_multi_bubble_answer_intact() {
             "The chart is below.".to_string()
         ]
     );
+}
+
+#[test]
+fn an_operators_turn_is_told_it_can_schedule() {
+    let f = fixture(json!({}));
+    let operator = f
+        .config
+        .contact_for(OPERATOR, "")
+        .expect("the operator is allowlisted");
+    let prompt = agent::build_prompt(&f.config, &turn_as(operator, "remind me at 5"));
+    assert!(prompt.contains("bridge schedule"), "{prompt}");
+    assert!(prompt.contains("bridge unschedule"), "{prompt}");
+    assert!(prompt.contains("25 may be pending"), "{prompt}");
+}
+
+#[test]
+fn nobody_else_is_told_they_can_make_the_bridge_send_things() {
+    // A reminder is a change to what this machine sends to people. The capability is the operator's,
+    // and the hint is only in front of the model when the tier says so.
+    let f = fixture(json!({}));
+    let prompt = agent::build_prompt(&f.config, &turn(&f, &["remind me at 5"]));
+    assert!(!prompt.contains("bridge schedule"), "{prompt}");
+    let limited = fixture(json!({"contacts": [
+        {"name": "Lee", "handles": ["+15550000111"], "tier": "limited"}
+    ]}));
+    let contact = limited
+        .config
+        .contact_for("+15550000111", "")
+        .expect("allowlisted");
+    let prompt = agent::build_prompt(&limited.config, &turn_as(contact, "remind me at 5"));
+    assert!(!prompt.contains("bridge schedule"), "{prompt}");
+}
+
+#[test]
+fn a_scheduled_turn_says_so_in_its_prompt() {
+    let f = fixture(json!({}));
+    let contact = f
+        .config
+        .contact_for(OPERATOR, "")
+        .expect("the operator is allowlisted");
+    let prompt = agent::build_scheduled_prompt(
+        &f.config,
+        contact,
+        "what did the build do overnight?",
+        imessage_bridge::paths::now() + 3_600.0,
+    );
+    assert!(prompt.starts_with("Scheduled turn."), "{prompt}");
+    assert!(prompt.contains("Nothing has just arrived"), "{prompt}");
+    assert!(
+        prompt.contains("what did the build do overnight?"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("<inbound"),
+        "there is no inbound text on a scheduled turn: {prompt}"
+    );
+    // The brevity contract still applies to a reminder, and so does the file contract.
+    assert!(prompt.contains("Reply now."), "{prompt}");
+    assert!(prompt.contains("Delete before you send"), "{prompt}");
+}
+
+#[test]
+fn the_shipped_rules_name_the_scheduling_commands() {
+    // The argv and the prompt have to agree: an operator tier is told it can schedule, and the rules
+    // file is where it learns how. This fails if one moves without the other.
+    let text = std::fs::read_to_string(rules_file()).expect("the shipped rules file");
+    for needle in [
+        "bridge schedule",
+        "bridge unschedule",
+        "bridge schedules",
+        "the reminder does not exist",
+    ] {
+        assert!(text.contains(needle), "{needle} left the rules file");
+    }
 }

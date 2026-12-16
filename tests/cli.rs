@@ -7,7 +7,7 @@ mod support;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
-use support::{FRIEND, FRIEND_CHAT, FakeDatabase, TempDir, fixture, fixture_with_db};
+use support::{FRIEND, FRIEND_CHAT, FakeDatabase, Fixture, TempDir, fixture, fixture_with_db};
 
 struct Output {
     code: i32,
@@ -526,4 +526,178 @@ fn a_missing_attachment_is_named_rather_than_half_sent() {
     assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
     assert!(out.stdout.contains("/no/such/file.pdf"), "{}", out.stdout);
     assert!(out.stdout.contains("failed"), "{}", out.stdout);
+}
+
+// -- scheduling -----------------------------------------------------------
+
+fn schedules_of(f: &Fixture) -> Vec<Value> {
+    let Ok(text) = std::fs::read_to_string(Path::new(&f.config.state_dir).join("state.json"))
+    else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Value>(&text)
+        .expect("state is JSON")
+        .get("schedules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_schedule_is_written_to_state_and_says_what_it_will_do() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["schedule", "20m", "standup", "in", "20"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("in 20m"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("send to Friend") || out.stdout.contains("send to Me"),
+        "{}",
+        out.stdout
+    );
+    assert!(
+        out.stdout.contains("cancel with `bridge unschedule"),
+        "{}",
+        out.stdout
+    );
+    let rows = schedules_of(&f);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["text"], json!("standup in 20"));
+    assert_eq!(
+        rows[0]["prompt"],
+        json!(""),
+        "a text has no question stored beside it"
+    );
+
+    // An ask stores the question, not the words.
+    let out = bridge(
+        &f.path,
+        &[
+            "schedule",
+            "morning",
+            "what broke?",
+            "--ask",
+            "--contact",
+            "Friend",
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let rows = schedules_of(&f);
+    let asked = rows
+        .iter()
+        .find(|row| row["prompt"].as_str().is_some_and(|text| !text.is_empty()))
+        .expect("the ask is there");
+    assert_eq!(asked["prompt"], json!("what broke?"));
+    assert_eq!(asked["text"], json!(""));
+}
+
+#[test]
+fn a_time_that_cannot_be_read_is_refused_with_the_shapes_that_work() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["schedule", "soon", "x"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("must be a clock time"),
+        "{}",
+        out.stderr
+    );
+    assert!(schedules_of(&f).is_empty(), "it stored one anyway");
+}
+
+#[test]
+fn scheduling_to_somebody_off_the_allowlist_is_refused() {
+    let f = fixture(json!({}));
+    for args in [
+        vec!["schedule", "20m", "x", "--contact", "+19999999999"],
+        vec!["schedule", "20m", "x", "--chat", "iMessage;-;+19999999999"],
+    ] {
+        let out = bridge(&f.path, &args);
+        assert_eq!(out.code, 2, "{args:?}: {}{}", out.stdout, out.stderr);
+        assert!(
+            out.stderr.contains("not on the allowlist"),
+            "{args:?}: {}",
+            out.stderr
+        );
+    }
+    assert!(schedules_of(&f).is_empty());
+}
+
+#[test]
+fn an_empty_message_and_an_unknown_repeat_are_both_refused() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["schedule", "20m"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("nothing to schedule"), "{}", out.stderr);
+    let out = bridge(&f.path, &["schedule", "20m", "x", "--every", "fortnightly"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("not a repeat unit"), "{}", out.stderr);
+}
+
+#[test]
+fn schedules_lists_and_unschedule_cancels_by_a_prefix() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["schedule", "20m", "standup"]);
+    let id = out
+        .stdout
+        .split_whitespace()
+        .next()
+        .expect("the id is first")
+        .to_string();
+    assert_eq!(id.len(), 6, "{id}");
+
+    let out = bridge(&f.path, &["schedules"]);
+    assert!(out.stdout.contains("standup"), "{}", out.stdout);
+    assert!(out.stdout.contains("1 pending"), "{}", out.stdout);
+
+    let out = bridge(&f.path, &["schedules", "--json"]);
+    let payload: Value = serde_json::from_str(&out.stdout).expect("json");
+    assert_eq!(payload["schedules"][0]["id"], json!(id));
+
+    // The same thing twice is one schedule, not two.
+    let out = bridge(&f.path, &["schedule", "20m", "standup"]);
+    assert!(out.stdout.contains("already scheduled"), "{}", out.stdout);
+
+    let out = bridge(&f.path, &["unschedule", &id[..3]]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("cancelled"), "{}", out.stdout);
+    assert!(schedules_of(&f).is_empty());
+
+    let out = bridge(&f.path, &["unschedule", "ffff99"]);
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stdout.contains("nothing scheduled with id"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn status_shows_the_next_thing_it_will_send_on_its_own() {
+    let f = fixture(json!({}));
+    bridge(&f.path, &["schedule", "2h", "call the dentist"]);
+    let out = bridge(&f.path, &["status"]);
+    // The status line points at `bridge schedules` rather than duplicating the queue.
+    let line = out
+        .stdout
+        .lines()
+        .find(|line| line.starts_with("scheduled:"))
+        .unwrap_or_default();
+    assert!(line.contains("1 pending"), "{line}");
+    assert!(line.contains("Me"), "{line}");
+    assert!(line.contains("bridge schedules"), "{line}");
+
+    let out = bridge(&f.path, &["status", "--json"]);
+    let payload: Value = serde_json::from_str(&out.stdout).expect("status --json");
+    assert_eq!(payload["schedules"][0]["text"], json!("call the dentist"));
+    assert_eq!(payload["schedules"][0]["contact"], json!("Me"));
+}
+
+#[test]
+fn unschedule_all_clears_the_queue() {
+    let f = fixture(json!({}));
+    bridge(&f.path, &["schedule", "20m", "one"]);
+    bridge(&f.path, &["schedule", "40m", "two"]);
+    let out = bridge(&f.path, &["unschedule", "all"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("2 of 2 removed"), "{}", out.stdout);
+    assert!(schedules_of(&f).is_empty());
 }

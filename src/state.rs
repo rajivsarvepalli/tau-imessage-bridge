@@ -174,6 +174,10 @@ pub struct StateData {
     /// cleared when the last one comes back, so `bridge status` can tell "building" from "stuck"
     /// from another process.
     pub running: Option<Value>,
+    /// Scheduled outbound turns, in the order they were created. In state.json rather than in
+    /// memory because a reminder that dies with a restart is not a reminder.
+    #[serde(default)]
+    pub schedules: Vec<crate::schedule::Entry>,
     pub last_probe: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
