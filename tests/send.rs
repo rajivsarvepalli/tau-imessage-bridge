@@ -409,3 +409,60 @@ fn a_missing_attach_script_is_reported() {
         outcome.detail
     );
 }
+
+// -- a group reply never becomes a private message ---------------------------
+
+#[test]
+fn a_group_send_has_no_participant_fallback() {
+    // `send.applescript` falls back to `send … to participant` when the chat id is unknown. In a
+    // group that would deliver the reply as a DM to whoever spoke last, which is neither what was
+    // asked nor what anybody in the room expects. Failing the send is the correct outcome.
+    let group = "iMessage;+;chat9876543210";
+    let private = "iMessage;-;+15551234567";
+    let messenger = imessage_bridge::send::Messenger::new("/tmp/scripts", "/usr/bin/osascript");
+    let argv = messenger.send_text_argv(
+        "send.applescript",
+        group,
+        "/tmp/body.txt",
+        "+15551234567",
+        30.0,
+    );
+    assert_eq!(
+        argv[4], "",
+        "a group must not fall back to a handle: {argv:?}"
+    );
+    let argv = messenger.send_text_argv(
+        "send.applescript",
+        private,
+        "/tmp/body.txt",
+        "+15551234567",
+        30.0,
+    );
+    assert_eq!(
+        argv[4], "+15551234567",
+        "a 1:1 keeps the fallback that has always worked"
+    );
+    let argv = imessage_bridge::send::Messenger::new("/tmp/scripts", "/usr/bin/osascript")
+        .send_file_argv(
+            "attach.applescript",
+            group,
+            "/tmp/a.png",
+            "+15551234567",
+            30.0,
+        );
+    assert_eq!(
+        argv[4], "",
+        "an attachment into a group obeys the same rule"
+    );
+}
+
+#[test]
+fn the_fallback_rule_is_one_function_and_reads_the_guid_shape() {
+    use imessage_bridge::send::Messenger;
+    assert_eq!(Messenger::fallback_handle("iMessage;+;chat1", "+1555"), "");
+    assert_eq!(
+        Messenger::fallback_handle("SMS;-;+15551234567", "+1555"),
+        "+1555"
+    );
+    assert_eq!(Messenger::fallback_handle("", "+1555"), "+1555");
+}

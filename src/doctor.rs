@@ -9,7 +9,7 @@ use std::path::Path;
 use sha2::{Digest, Sha256};
 
 use crate::agent::Harness;
-use crate::config::{Config, TAPBACKS};
+use crate::config::{Config, TAPBACKS, same_chat_guid};
 use crate::db::ChatStore;
 use crate::exec;
 use crate::react;
@@ -120,7 +120,7 @@ pub fn check_database(config: &Config) -> Check {
         }
     };
     let latest = store.latest_rowid();
-    let chats = store.chats(5, 30);
+    let chats = store.chats(5, 30, false);
     drop(store);
     Check::new(
         "chat.db",
@@ -130,6 +130,66 @@ pub fn check_database(config: &Config) -> Check {
             chats.len()
         ),
     )
+}
+
+/// Does every configured group actually name a thread in the store?
+///
+/// A mistyped guid is otherwise invisible: the group never matches, nothing is ever answered there,
+/// and no log line says why. This is the check that turns "the bridge is ignoring standup" into one
+/// sentence naming the guid.
+pub fn check_groups(config: &Config) -> Check {
+    if config.groups.is_empty() {
+        return Check::new("groups", true, "none configured".to_string());
+    }
+    let threads: Vec<String> = match ChatStore::open(&config.db_path) {
+        Ok(store) => store
+            .chats(400, 365 * 3, true)
+            .into_iter()
+            .map(|chat| chat.guid)
+            .collect(),
+        Err(_) => {
+            // No store means no way to check; the chat.db line already says what to fix.
+            return Check::new(
+                "groups",
+                true,
+                format!(
+                    "{} configured, thread names unchecked (chat.db unreadable)",
+                    config.groups.len()
+                ),
+            );
+        }
+    };
+    let mut missing: Vec<String> = Vec::new();
+    for group in &config.groups {
+        let found = group
+            .chat_guids
+            .iter()
+            .any(|want| threads.iter().any(|guid| same_chat_guid(want, guid)));
+        if !found {
+            missing.push(format!("{} ({})", group.name, group.chat_guids.join(", ")));
+        }
+    }
+    if missing.is_empty() {
+        Check::new(
+            "groups",
+            true,
+            format!(
+                "{} allowlisted, each matching a thread",
+                config.groups.len()
+            ),
+        )
+    } else {
+        Check::new(
+            "groups",
+            false,
+            format!(
+                "{} configured but no such thread in chat.db: {}",
+                missing.len(),
+                missing.join("; ")
+            ),
+        )
+        .with_fix("find the guid with `bridge chats --groups`; the bridge answers no thread it cannot match")
+    }
 }
 
 pub fn check_rules(config: &Config) -> Check {
@@ -398,6 +458,7 @@ pub fn run(
         check_config(config),
         check_allowlist(config),
         check_database(config),
+        check_groups(config),
         check_rules(config),
         check_binary(config, harness),
         check_work_root(config),

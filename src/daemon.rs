@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 use crate::agent::{self, AgentResult, Harness, Turn};
-use crate::config::{Config, Contact};
+use crate::config::{Config, Contact, Group};
 use crate::db::{self, ChatStore, Msg};
 use crate::exec::Cancel;
 use crate::logging::{self, clip, log};
@@ -137,6 +137,79 @@ impl Ticker {
     }
 }
 
+/// Why a message in a group should get a reply, or `None` when it should not.
+///
+/// Three ways in, all of them "somebody spoke to it": the message opens with one of the group's
+/// address words, it @-mentions the identity the bridge sends as, or it replies to a message the
+/// bridge itself sent. Everything else in a group is other people talking, and staying out of that is
+/// the whole reason groups are allowlisted per thread: a bridge that volunteers observations in a room
+/// of four people is not a bridge, it is a participant, and nobody consented to that.
+///
+/// `own_handles` are the handles the bridge speaks as — the operator's, since it sends *as* them — and
+/// `our_guids` the guids of messages it has already sent in that thread.
+pub fn group_trigger(
+    msg: &Msg,
+    group: &Group,
+    own_handles: &[String],
+    our_guids: &[String],
+) -> Option<String> {
+    let text = msg.text.trim();
+    if text.is_empty() {
+        return None;
+    }
+    // "bridge, what time is it?" / "@bridge hi" / "Bridge: status". The first word only: a message that
+    // merely contains the word later is somebody using it in a sentence.
+    let first = text
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_start_matches('@')
+        .trim_end_matches([':', ',', '.', '!', '?', ';'])
+        .to_lowercase();
+    if group.address_words().contains(&first) {
+        return Some(format!("named:{first}"));
+    }
+    // A real @-mention. Apple stores the mentioned id in several shapes across versions —
+    // "+15551234567", ";+15551234567", "person:…:+1555…", an email, or a chat-internal row id that
+    // matches no handle at all — so this compares the digits (or whole email) at the end of each, which
+    // is what survives all of those.
+    if !own_handles.is_empty() && !msg.mentions.is_empty() {
+        let ours: Vec<(String, String)> = own_handles
+            .iter()
+            .map(|handle| crate::config::handle_key(handle))
+            .collect();
+        let hit = msg.mentions.iter().any(|mention| {
+            let (kind, value) = crate::config::handle_key(mention);
+            // A chat-internal row id reduces to a couple of digits; requiring a real length stops
+            // "12" from matching the tail of somebody's number.
+            value.len() >= 6
+                && ours.iter().any(|(our_kind, our_value)| {
+                    our_kind == &kind
+                        && (our_value == &value
+                            || our_value.ends_with(value.as_str())
+                            || value.ends_with(our_value.as_str()))
+                })
+        });
+        if hit {
+            return Some("mention".to_string());
+        }
+    }
+    if !msg.reply_to.is_empty() && our_guids.contains(&msg.reply_to) {
+        return Some("reply".to_string());
+    }
+    // Stores older than macOS 12 keep mentions inside the attributed body only, where they surface in
+    // `text` as "@Name". Match the address words there as a last resort.
+    let lower = text.to_lowercase();
+    if group
+        .address_words()
+        .iter()
+        .any(|word| lower.contains(&format!("@{word}")))
+    {
+        return Some("mention_in_text".to_string());
+    }
+    None
+}
+
 /// The turn's own thread: ask the harness, and only the harness.
 ///
 /// Nothing in here touches state, chat.db, or the send queue — the loop does all of that when this
@@ -226,6 +299,11 @@ pub struct Pending {
     /// Non-zero while a pause holds this burst: the messages are kept, not dropped, and are
     /// answered the moment the pause lifts.
     pub held_until: f64,
+    /// The group's display name, empty in a 1:1 thread.
+    pub group: String,
+    /// Why this burst was worth replying to, for a group: what [`group_trigger`] returned. Kept in
+    /// the state file so a restarted bridge can still say why it is about to speak in a room.
+    pub addressed: String,
 }
 
 impl Pending {
@@ -242,6 +320,8 @@ impl Pending {
             plan: String::new(),
             read_marked: false,
             thread_opened: false,
+            group: String::new(),
+            addressed: String::new(),
             held_until: 0.0,
         }
     }
@@ -771,6 +851,25 @@ impl Bridge {
             } else {
                 entry.chat.clone()
             };
+            // A group guid is `service;+;chat…` and a 1:1 is `service;-;handle`, so the shape says
+            // which kind of thread this is without opening the store — which is not open yet at this
+            // point in the tick. Scheduling into a group obeys the same allowlist as speaking in one:
+            // without this, `--chat` would be a way to talk in a room the operator refused.
+            if chat.contains(";+;") && self.config.group_for(&chat).is_none() {
+                self.state.data.schedules.remove(index);
+                self.state.stat("schedules_dropped", 1);
+                log(
+                    &self.config.log_dir,
+                    "warn",
+                    "schedule_dropped",
+                    vec![
+                        ("id", json!(entry.id)),
+                        ("chat", json!(chat)),
+                        ("reason", json!("that group is not in `groups`")),
+                    ],
+                );
+                continue;
+            }
             if self.paused(&chat, at) {
                 log(
                     &self.config.log_dir,
@@ -992,26 +1091,78 @@ impl Bridge {
             if msg.text.is_empty() && !msg.has_attachments {
                 continue;
             }
-            if msg.is_group {
-                log(
-                    &self.config.log_dir,
-                    "info",
-                    "skipped_group",
-                    vec![
-                        ("chat", json!(msg.chat_guid)),
-                        ("handle", json!(msg.handle)),
-                        ("text", json!(clip(&msg.text, 80))),
-                    ],
-                );
-                continue;
-            }
-            let contact = match self.config.contact_for(&msg.handle, &msg.chat_guid) {
-                Some(contact) => contact.clone(),
+            // A group is three decisions, in this order: is the thread allowlisted, is the sender,
+            // and did anybody actually speak to the bridge. Anything that fails one of them is
+            // context — still in the history the next addressed turn reads, never a reply of its own.
+            let group = if msg.is_group {
+                match self.config.group_for(&msg.chat_guid) {
+                    Some(group) => Some(group.clone()),
+                    None => {
+                        self.note_unlisted_group(&msg, at);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            // Look a group sender up by handle only. A Contact's `chat_guids` name 1:1 threads, and a
+            // group's guid must never be what qualifies somebody for a turn.
+            let lookup_chat = if group.is_some() {
+                ""
+            } else {
+                msg.chat_guid.as_str()
+            };
+            let contact = match self.config.contact_for(&msg.handle, lookup_chat) {
+                Some(contact) => {
+                    let mut contact = contact.clone();
+                    if group.is_some() {
+                        // Tier and limits stay the speaker's; the workspace and the Tau session become
+                        // the group's, so a group never continues somebody's private conversation.
+                        contact.group_chat = msg.chat_guid.clone();
+                    }
+                    contact
+                }
                 None => {
+                    if let Some(group) = &group {
+                        log(
+                            &self.config.log_dir,
+                            "debug",
+                            "group_context",
+                            vec![
+                                ("chat", json!(msg.chat_guid)),
+                                ("group", json!(group.name)),
+                                ("handle", json!(msg.handle)),
+                                ("why", json!("sender_not_allowlisted")),
+                            ],
+                        );
+                        continue;
+                    }
                     self.note_unlisted(&msg);
                     continue;
                 }
             };
+            let mut addressed = String::new();
+            if let Some(group) = &group {
+                let ours = self.operator_handles();
+                let guids = self.state.bridge_guids(&msg.chat_guid);
+                match group_trigger(&msg, group, &ours, &guids) {
+                    Some(reason) => addressed = reason,
+                    None => {
+                        log(
+                            &self.config.log_dir,
+                            "debug",
+                            "group_context",
+                            vec![
+                                ("chat", json!(msg.chat_guid)),
+                                ("group", json!(group.name)),
+                                ("handle", json!(msg.handle)),
+                                ("why", json!("not_addressed")),
+                            ],
+                        );
+                        continue;
+                    }
+                }
+            }
             let until = if self.paused(&msg.chat_guid, at) {
                 self.state.paused_until(&msg.chat_guid)
             } else {
@@ -1063,6 +1214,10 @@ impl Bridge {
             entry.messages.push(msg);
             entry.last_seen = at;
             entry.contact = contact.clone();
+            entry.group = group.map(|group| group.name).unwrap_or_default();
+            if !addressed.is_empty() {
+                entry.addressed = addressed.clone();
+            }
             if until > at {
                 // Held, not dropped. A pause means "stay quiet for a bit", not "lose what arrives
                 // during it": these become the next turn the moment it lifts.
@@ -1199,6 +1354,9 @@ impl Bridge {
             reaction: entry.reaction.clone(),
             reaction_reason: entry.reaction_reason.clone(),
             plan: entry.plan.clone(),
+            group: entry.group.clone(),
+            addressed: entry.addressed.clone(),
+            participants: self.participants_for(&entry.chat_guid, entry.contact.in_group()),
         };
         let turn_number = self.state.bump(&entry.chat_guid, "turns");
         turn.attachments = self.attachments_for(&turn, &entry.contact);
@@ -2083,6 +2241,44 @@ impl Bridge {
     // -- bookkeeping -------------------------------------------------------
 
     /// A text we did not send means someone picked the thread up by hand. Back off.
+    /// The identities the bridge speaks as: an @-mention of any of these is an @-mention of the
+    /// bridge, because the bridge sends *as* the operator.
+    fn operator_handles(&self) -> Vec<String> {
+        self.config
+            .contacts
+            .iter()
+            .filter(|contact| contact.enabled && contact.tier == "operator")
+            .flat_map(|contact| contact.handles.iter().cloned())
+            .collect()
+    }
+
+    /// A message in a group nobody allowlisted. Logged once an hour per thread rather than once per
+    /// message, because group threads produce a lot of messages nobody addressed to the bridge, and a
+    /// log that shouts about all of them hides the one that matters.
+    fn note_unlisted_group(&mut self, msg: &Msg, at: f64) {
+        let key = format!("group:{}", msg.chat_guid);
+        if at - self.state.last_notice(&key) < 3600.0 {
+            return;
+        }
+        self.state.mark_notice(&key);
+        log(
+            &self.config.log_dir,
+            "info",
+            "group_not_allowlisted",
+            vec![
+                ("chat", json!(msg.chat_guid)),
+                ("name", json!(msg.chat_name)),
+                ("handle", json!(msg.handle)),
+                (
+                    "hint",
+                    json!(
+                        "add it to `groups` in config.json to allow it; `bridge chats --groups` prints the guid"
+                    ),
+                ),
+            ],
+        );
+    }
+
     fn note_outbound(&mut self, msg: &Msg) {
         if self.options.dry_run || msg.chat_guid.is_empty() {
             return;
@@ -2103,6 +2299,10 @@ impl Bridge {
             .state
             .is_our_send(&msg.chat_guid, &msg.text, msg.date, 150.0)
         {
+            // This row is the bridge's own words coming back out of the store. Recording the guid is
+            // what lets a later "reply to that" in a group be recognised as aimed at the bridge.
+            self.state
+                .note_bridge_guid(&msg.chat_guid, &msg.guid, msg.date);
             return;
         }
         if msg.text.is_empty() && msg.attachments.is_empty() {
@@ -2121,6 +2321,9 @@ impl Bridge {
                     ("attachments", json!(msg.attachments.len())),
                 ],
             );
+            // The echo of a file the bridge sent is still a message the bridge sent.
+            self.state
+                .note_bridge_guid(&msg.chat_guid, &msg.guid, msg.date);
             return;
         }
         if self.state.paused_until(&msg.chat_guid) > now() {
@@ -2266,6 +2469,18 @@ impl Bridge {
                 (guid, handle)
             })
             .collect()
+    }
+
+    /// Who is in the thread, for a group turn only. A 1:1 thread has an obvious audience and Apple's
+    /// membership table says little there, so the lookup is skipped rather than answered badly.
+    fn participants_for(&self, chat_guid: &str, in_group: bool) -> Vec<String> {
+        if !in_group {
+            return Vec::new();
+        }
+        match self.store.as_ref() {
+            Some(store) => store.participants(chat_guid),
+            None => Vec::new(),
+        }
     }
 
     fn history_for(&self, entry: &Pending) -> Vec<Msg> {

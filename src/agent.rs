@@ -228,6 +228,12 @@ pub struct Turn {
     /// The plan line already delivered, if any. The turn is told it went, so it answers with the
     /// outcome instead of restating the intention.
     pub plan: String,
+    /// The group's display name; empty in a 1:1 thread.
+    pub group: String,
+    /// Why the bridge was spoken to (`named:bridge`, `mention`, `reply`), group turns only.
+    pub addressed: String,
+    /// Who is in the thread, as handles, for a group turn. Empty when the store cannot say.
+    pub participants: Vec<String>,
 }
 
 impl Turn {
@@ -332,6 +338,27 @@ fn seed_instructions(path: &Path, config: &Config) {
     let _ = std::fs::write(target, format!("{header}{}\n", rules.trim()));
 }
 
+/// Who is listening, named. The turn is told the audience because the audience is what makes a group
+/// reply different from a private one: the words are the same, the exposure is not. Handles the
+/// allowlist knows are named with their tier; handles it does not are marked, so the model can see
+/// that a stranger's "@bridge" was never an instruction it accepted.
+fn audience(participants: &[String], config: &Config) -> String {
+    if participants.is_empty() {
+        return "; who else is in the thread is not known".to_string();
+    }
+    let mut names: Vec<String> = Vec::new();
+    for handle in participants {
+        let label = match config.contact_for(handle, "") {
+            Some(contact) => format!("{} ({}, {})", contact.name, handle, contact.tier),
+            None => format!("{handle} (not on the allowlist)"),
+        };
+        if !names.contains(&label) {
+            names.push(label);
+        }
+    }
+    format!("; in the thread: {}", names.join(", "))
+}
+
 pub fn build_prompt(config: &Config, turn: &Turn) -> String {
     let contact = &turn.contact;
     let last = turn.messages.last();
@@ -345,6 +372,27 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
         format!("tier: {}", contact.tier),
         format!("working directory: {}", work_dir(config, contact)),
     ];
+    if contact.in_group() {
+        let name = if turn.group.is_empty() {
+            turn.chat_guid.as_str()
+        } else {
+            turn.group.as_str()
+        };
+        parts.push(format!(
+            "thread: group \"{name}\" — addressed by {}{}",
+            if turn.addressed.is_empty() {
+                contact.name.clone()
+            } else {
+                format!("{} ({})", contact.name, turn.addressed)
+            },
+            audience(&turn.participants, config)
+        ));
+        parts.push(
+            "Other people can see this thread. Write what you send as something said out loud in that \
+             room: it is addressed to whoever spoke to you, and everybody else reads it."
+                .to_string(),
+        );
+    }
     if contact.tier == "operator" {
         parts.push(operator_tool_hint(config));
     }
@@ -361,7 +409,8 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
     if !turn.plan.is_empty() {
         parts.push(format!("plan already sent to them: {:?}", turn.plan));
         parts.push(
-            "Do not repeat or restate that plan. They already have it. Answer with the outcome              only, in one or two short lines."
+            "Do not repeat or restate that plan. They already have it. Answer with the outcome only, \
+             in one or two short lines."
                 .to_string(),
         );
     }

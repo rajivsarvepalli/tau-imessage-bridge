@@ -25,6 +25,17 @@ SELECT m.ROWID AS rowid, m.guid AS guid, m.text AS text, m.attributedBody AS att
 FROM message m LEFT JOIN handle h ON h.ROWID = m.handle_id
 WHERE m.ROWID > ? ORDER BY m.ROWID ASC LIMIT ?";
 
+/// The parent of a threaded reply. `thread_id` is the ROWID of the message being replied to; an
+/// ordinary message has 0 or NULL, which yields no row.
+const SELECT_REPLY_TO: &str = "
+SELECT p.guid FROM message m JOIN message p ON p.ROWID = m.thread_id
+WHERE m.ROWID = ?";
+
+/// Apple stores mentions per message as JSON in `message_infos` (macOS 12 and later). Older stores
+/// keep them only inside the attributed body, which is why every caller of this tolerates the table
+/// being absent.
+const SELECT_MENTIONS: &str = "SELECT data FROM message_infos WHERE message_id = ?";
+
 const SELECT_CHAT_OF_MESSAGE: &str = "
 SELECT c.guid AS guid, c.style AS style, c.chat_identifier AS identifier, c.display_name AS name
 FROM chat c JOIN chat_message_join cm ON cm.chat_id = c.ROWID
@@ -67,6 +78,36 @@ pub struct Msg {
     pub spam: bool,
     /// `None` when the schema has no `date_read` column at all (pre-Yosemite stores).
     pub read_at: Option<f64>,
+    /// The guid of the message this one replies to, when the store records a threaded reply.
+    ///
+    /// It is how "reply to the bridge" is recognised in a group: the bridge's own outbound rows are
+    /// recorded with their guids, and a reply's `thread_id` points at one of them.
+    pub reply_to: String,
+    /// Ids mentioned in this message, as Apple stores them — a handle like `+1555…`, a chat id, or a
+    /// person guid. Empty when the store has no `message_infos` table.
+    pub mentions: Vec<String>,
+}
+
+/// `{"mentions":[{"range":{…},"id":";+15551234567"}, …]}`.
+pub fn mention_ids(json_text: &str) -> Vec<String> {
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(json_text) else {
+        return Vec::new();
+    };
+    parsed
+        .get("mentions")
+        .and_then(|mentions| mentions.as_array())
+        .map(|mentions| {
+            mentions
+                .iter()
+                .filter_map(|mention| {
+                    mention
+                        .get("id")
+                        .and_then(|id| id.as_str())
+                        .map(str::to_string)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl Msg {
@@ -211,6 +252,8 @@ pub fn reaction_emoji(associated_message_type: i64) -> &'static str {
 #[derive(Debug, Clone, Serialize)]
 pub struct ChatSummary {
     pub guid: String,
+    /// style 45/40 (group iMessage / MMS) rather than 1 (1:1).
+    pub is_group: bool,
     pub identifier: String,
     pub name: String,
     pub service: String,
@@ -310,7 +353,7 @@ impl ChatStore {
     }
 
     fn query_msgs(&mut self, sql: &str, after_rowid: i64, limit: i64) -> Vec<Msg> {
-        let mut rows = Vec::new();
+        let mut rows: Vec<Msg> = Vec::new();
         if let Ok(statement) = self.conn.prepare(sql) {
             let mut statement = statement;
             if let Ok(iter) = statement.query_map(rusqlite::params![after_rowid, limit], |row| {
@@ -326,6 +369,12 @@ impl ChatStore {
             msg.chat_guid = guid;
             msg.chat_name = name;
             msg.is_group = is_group;
+            // Only group rows need the extra two reads: nobody is @-mentioned in a 1:1 thread, and a
+            // reply in a 1:1 thread is the conversation itself.
+            if is_group {
+                msg.reply_to = self.reply_to(msg.rowid);
+                msg.mentions = self.mentions(msg.rowid);
+            }
         }
         rows
     }
@@ -434,6 +483,46 @@ impl ChatStore {
 
     /// `';-;'` marks a 1:1 thread, `';+;'` a group. Prefer the 1:1 thread a message appears in,
     /// because a message can be joined to both and the group one has the wrong window on screen.
+    /// The parent message's guid, or empty. A store with no `thread_id` column simply fails to
+    /// prepare, which is the same answer as "this was not a reply".
+    fn reply_to(&self, rowid: i64) -> String {
+        self.conn
+            .prepare(SELECT_REPLY_TO)
+            .ok()
+            .and_then(|mut statement| {
+                statement
+                    .query_row([rowid], |row| row.get::<_, Option<String>>(0))
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The ids mentioned in a message, read out of Apple's JSON. Anything the store says in a shape
+    /// this does not recognise yields nothing rather than a wrong answer: a bridge that thought it
+    /// was addressed would speak in front of people unprompted.
+    fn mentions(&self, rowid: i64) -> Vec<String> {
+        // No `message_infos` table (pre-Monterey) means prepare fails, which reads as "nobody was
+        // mentioned" — the safe direction for a bridge that would otherwise speak unprompted.
+        let raw: Option<Vec<u8>> =
+            self.conn
+                .prepare(SELECT_MENTIONS)
+                .ok()
+                .and_then(|mut statement| {
+                    statement
+                        .query_row([rowid], |row| row.get::<_, Option<Vec<u8>>>(0))
+                        .ok()
+                        .flatten()
+                });
+        let Some(raw) = raw else {
+            return Vec::new();
+        };
+        let Ok(text) = std::str::from_utf8(&raw) else {
+            return Vec::new();
+        };
+        mention_ids(text)
+    }
+
     fn chat_of(&self, rowid: i64) -> (String, String, bool) {
         let mut found: Vec<(String, String)> = Vec::new();
         if let Ok(mut statement) = self.conn.prepare(SELECT_CHAT_OF_MESSAGE) {
@@ -486,7 +575,7 @@ JOIN chat_message_join cm ON cm.message_id = m.ROWID
 JOIN chat c ON c.ROWID = cm.chat_id
 WHERE c.guid = ? AND m.ROWID < ? AND m.is_system_message = 0 AND m.associated_message_type = 0
 ORDER BY IFNULL(m.date, 0) DESC, m.ROWID DESC LIMIT ?";
-        let mut rows = Vec::new();
+        let mut rows: Vec<Msg> = Vec::new();
         if let Ok(mut statement) = self.conn.prepare(sql) {
             if let Ok(iter) = statement.query_map(
                 rusqlite::params![chat_guid, before_rowid, limit.max(1)],
@@ -550,11 +639,12 @@ ORDER BY IFNULL(m.date, 0) DESC, m.ROWID DESC LIMIT ?";
     }
 
     /// Recent 1:1 threads, for filling in the allowlist.
-    pub fn chats(&self, limit: usize, since_days: i64) -> Vec<ChatSummary> {
+    /// Recent threads, 1:1 or group depending on `groups_only`.
+    pub fn chats(&self, limit: usize, since_days: i64, groups_only: bool) -> Vec<ChatSummary> {
         let floor = now() - (since_days as f64) * 86_400.0;
         let mut statement = match self.conn.prepare(
             "SELECT c.ROWID AS id, c.guid AS guid, c.chat_identifier AS identifier,
-                    c.display_name AS name, c.service_name AS service,
+                    c.display_name AS name, c.service_name AS service, c.style AS style,
                     MAX(m.date) AS last_date, COUNT(m.ROWID) AS n
              FROM chat c LEFT JOIN chat_message_join cm ON cm.chat_id = c.ROWID
              LEFT JOIN message m ON m.ROWID = cm.message_id
@@ -581,6 +671,10 @@ ORDER BY IFNULL(m.date, 0) DESC, m.ROWID DESC LIMIT ?";
                     .ok()
                     .flatten()
                     .unwrap_or_default(),
+                row.get::<_, Option<i64>>("style")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(1),
                 row.get::<_, Option<i64>>("last_date").ok().flatten(),
                 row.get::<_, Option<i64>>("n").ok().flatten().unwrap_or(0),
             ))
@@ -590,8 +684,12 @@ ORDER BY IFNULL(m.date, 0) DESC, m.ROWID DESC LIMIT ?";
         };
         let mut out = Vec::new();
         for row in iter.flatten() {
-            let (guid, identifier, name, service, last_date, count) = row;
-            if !guid.contains(";-;") {
+            let (guid, identifier, name, service, style, last_date, count) = row;
+            // Messages uses `;+;` in a group chat guid and `;-;` in a 1:1 one; `style` says the same
+            // thing and is what Apple's own tooling reads, so both are checked rather than trusting
+            // the separator alone.
+            let is_group = style >= 40 || guid.contains(";+;chat");
+            if is_group != groups_only {
                 continue;
             }
             let stamp = match last_date {
@@ -602,6 +700,7 @@ ORDER BY IFNULL(m.date, 0) DESC, m.ROWID DESC LIMIT ?";
                 continue;
             }
             out.push(ChatSummary {
+                is_group,
                 last: utc_of(stamp)
                     .map(|moment| {
                         moment
@@ -620,6 +719,36 @@ ORDER BY IFNULL(m.date, 0) DESC, m.ROWID DESC LIMIT ?";
                 break;
             }
         }
+        out
+    }
+
+    /// Who is in a thread, as handles. Apple keeps membership in `chat_handle_join`; a store without
+    /// it — or a thread where it says nothing useful — returns nothing, and the prompt then says the
+    /// audience is unknown rather than guessing at who is listening.
+    pub fn participants(&self, chat_guid: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let Ok(mut statement) = self.conn.prepare(
+            "SELECT h.id AS id FROM handle h
+             JOIN chat_handle_join ch ON ch.handle_id = h.ROWID
+             JOIN chat c ON c.ROWID = ch.chat_id
+             WHERE c.guid = ?",
+        ) else {
+            return out;
+        };
+        if let Ok(iter) = statement.query_map([chat_guid], |row| {
+            Ok(row
+                .get::<_, Option<String>>("id")
+                .ok()
+                .flatten()
+                .unwrap_or_default())
+        }) {
+            for handle in iter.flatten() {
+                if !handle.is_empty() && !out.contains(&handle) {
+                    out.push(handle);
+                }
+            }
+        }
+        out.sort();
         out
     }
 

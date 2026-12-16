@@ -14,6 +14,14 @@
     { "name": "Dana", "handles": ["+15559876543"], "tier": "trusted", "tools": ["read", "search"] },
     { "name": "Lee", "handles": ["lee@example.com"], "tier": "limited", "enabled": false }
   ],
+  "groups": [
+    {
+      "name": "Standup",
+      "chat_guids": ["iMessage;+;chat123456789012345678"],
+      "enabled": true,
+      "address": ["bridge"]
+    }
+  ],
   "operator_chat": "iMessage;-;+15551234567",
   "notify_unlisted": true,
 

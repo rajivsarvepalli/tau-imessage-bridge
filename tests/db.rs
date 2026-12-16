@@ -329,7 +329,7 @@ fn chats_lists_only_direct_threads() {
             ..Default::default()
         },
     );
-    let rows = store.chats(10, 30);
+    let rows = store.chats(10, 30, false);
     assert_eq!(
         rows.iter()
             .map(|row| row.identifier.clone())

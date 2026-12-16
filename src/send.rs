@@ -166,9 +166,23 @@ impl Messenger {
             script.to_string(),
             chat_guid.to_string(),
             body_file.to_string(),
-            handle.to_string(),
+            Self::fallback_handle(chat_guid, handle).to_string(),
             ((timeout - 5.0).max(10.0) as i64).to_string(),
         ]
+    }
+
+    /// The handle `send.applescript` may address if the chat id is unknown — empty for a group.
+    ///
+    /// A group guid is `service;+;chat…` and a 1:1 is `service;-;handle`. The script's fallback sends
+    /// to a *participant*, which in a group means the reply arrives as a private message to whoever
+    /// spoke, in a conversation nobody asked for. Silence is the right failure there: the send is
+    /// reported as failed and the thread keeps its peace.
+    pub fn fallback_handle<'a>(chat_guid: &str, handle: &'a str) -> &'a str {
+        if chat_guid.contains(";+;") {
+            ""
+        } else {
+            handle
+        }
     }
 
     /// Send one message to a thread by its id, falling back to addressing the participant.
@@ -217,7 +231,7 @@ impl Messenger {
             script.to_string(),
             chat_guid.to_string(),
             path.to_string(),
-            handle.to_string(),
+            Self::fallback_handle(chat_guid, handle).to_string(),
             ((timeout - 5.0).max(10.0) as i64).to_string(),
         ]
     }
