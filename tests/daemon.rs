@@ -3408,6 +3408,42 @@ mod approvals {
     }
 
     #[test]
+    fn a_denial_made_at_the_keyboard_still_reaches_the_requester() {
+        // `bridge deny 4f2a1b` writes the decision; the loop delivers the news. If it did not, the CLI
+        // would be the way to refuse somebody in silence, which is the one thing the notification text
+        // exists to prevent.
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        let after_ask = h.sent().len();
+        h.bridge.state.decide_approval(
+            &id,
+            Status::Denied,
+            "bridge deny",
+            imessage_bridge::paths::now(),
+        );
+        h.bridge.state.save().expect("save");
+        h.rebuild(Options::default());
+        h.poll();
+        assert!(
+            h.sent().len() > after_ask
+                && h.sent()
+                    .iter()
+                    .any(|(chat, text)| chat == FRIEND_CHAT && text.contains("said no")),
+            "the requester was never told: {:?}",
+            h.sent()
+        );
+        // Once only.
+        let told = h.sent().len();
+        h.poll();
+        h.poll();
+        assert_eq!(
+            h.sent().len(),
+            told,
+            "the refusal was repeated on later ticks"
+        );
+    }
+
+    #[test]
     fn a_paused_operators_thread_still_accepts_a_decision() {
         // Pausing a thread is "stay quiet about the conversation", not "the operator loses control".
         // If decisions were swallowed by the pause, pausing a busy thread would also make the

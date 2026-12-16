@@ -655,9 +655,36 @@ fn schedules_lists_and_unschedule_cancels_by_a_prefix() {
     // The same thing twice is one schedule, not two.
     let out = bridge(&f.path, &["schedule", "20m", "standup"]);
     assert!(out.stdout.contains("already scheduled"), "{}", out.stdout);
+    assert_eq!(schedules_of(&f).len(), 1, "it stored a duplicate anyway");
 
-    let out = bridge(&f.path, &["unschedule", &id[..3]]);
+    // Different words at the same time are different reminders.
+    let out = bridge(&f.path, &["schedule", "20m", "call", "the", "dentist"]);
+    assert!(!out.stdout.contains("already scheduled"), "{}", out.stdout);
+    assert_eq!(schedules_of(&f).len(), 2);
+    // A repeat of the same words is not the same agreement as a daily one.
+    let out = bridge(&f.path, &["schedule", "20m", "standup", "--every", "daily"]);
+    assert!(!out.stdout.contains("already scheduled"), "{}", out.stdout);
+    assert_eq!(schedules_of(&f).len(), 3);
+    // Nor is asking those words a question the same as sending them.
+    let out = bridge(&f.path, &["schedule", "20m", "standup", "--ask"]);
+    assert!(!out.stdout.contains("already scheduled"), "{}", out.stdout);
+    let rows = schedules_of(&f);
+    assert_eq!(rows.len(), 4, "{rows:?}");
+    // The state file stores an ask by filling `prompt` and leaving `text` empty; `ask` is only the
+    // derived name the CLI prints, so this reads what is actually on disk.
+    assert_eq!(
+        rows.iter().filter(|row| row["prompt"] != json!("")).count(),
+        1,
+        "the ask was not stored as an ask: {rows:?}"
+    );
+
+    // A full id cancels exactly one.
+    let out = bridge(&f.path, &["unschedule", &id]);
     assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("cancelled"), "{}", out.stdout);
+    assert_eq!(schedules_of(&f).len(), 3);
+    // `all` clears the queue, which is what a short prefix must not do by accident.
+    let out = bridge(&f.path, &["unschedule", "all"]);
     assert!(out.stdout.contains("cancelled"), "{}", out.stdout);
     assert!(schedules_of(&f).is_empty());
 

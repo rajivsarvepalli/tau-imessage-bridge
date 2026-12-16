@@ -597,7 +597,10 @@ pub struct Config {
     /// How long the operator has to answer. Long enough to be asked at dinner, short enough that a
     /// request is not still live next week.
     pub approval_expire_seconds: f64,
+    /// How many requests may be open at once, across everybody. A chatty harness should fill a log,
+    /// not the operator's phone.
     pub approval_max_open: usize,
+    /// …and per person. One thread asking for five different things is one thread asking twice.
     pub approval_max_open_per_contact: usize,
     /// Ceiling on the notification's length, in characters, because it is a text message.
     pub approval_notify_max_chars: usize,

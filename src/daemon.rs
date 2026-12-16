@@ -1122,6 +1122,8 @@ impl Bridge {
                     );
                     let body = approval::refused_text(&self.config, row);
                     self.tell_requester(row, &body, at);
+                    // `tell_requester` records the notice, so `notify_settled_approvals` will not
+                    // send it a second time on the next tick.
                 }
                 reply = Some(format!("Denied {}.", ids.join(", ")));
             }
@@ -1425,6 +1427,47 @@ impl Bridge {
 
     /// Anything the operator has been told about that never got an answer?
     ///
+    /// A request settled while the bridge was not looking — denied from a terminal, or refused by a
+    /// config change — still owes the person who asked an answer.
+    ///
+    /// The text path tells them inline; this catches everything else, so `bridge deny 4f2a1b` at a
+    /// keyboard and `no 4f2a1b` by phone reach the same sentence in the requesting thread. Without it,
+    /// the CLI would be the way to refuse somebody *silently* — the one outcome this feature is built
+    /// to make impossible.
+    fn notify_settled_approvals(&mut self, at: f64) {
+        // Two steps, because `paused` needs `&self` while the approvals list is borrowed: collect the
+        // candidates first, then drop the ones the thread does not want disturbed.
+        let candidates: Vec<approval::Approval> = self
+            .state
+            .data
+            .approvals
+            .iter()
+            .filter(|row| row.status == approval::Status::Denied && row.told_at == 0.0)
+            .cloned()
+            .collect();
+        let owed: Vec<approval::Approval> = candidates
+            .into_iter()
+            .filter(|row| !self.paused(&row.chat, at))
+            .collect();
+        for row in owed {
+            let body = approval::refused_text(&self.config, &row);
+            if self.tell_requester(&row, &body, at) {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "ask_outcome_sent",
+                    vec![
+                        ("id", json!(row.id)),
+                        ("chat", json!(row.chat)),
+                        ("by", json!(row.by)),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Anything the operator has been told about that never got an answer?
+    ///
     /// Lapsing quietly is the failure this avoids: the correspondent is still waiting for the build,
     /// and nobody told them the ask died. One line from the config, no model call.
     fn expire_approvals(&mut self, at: f64) {
@@ -1687,6 +1730,7 @@ impl Bridge {
         let mut sent = self.reap_in_flight(at);
         sent += self.fire_schedules(at);
         self.expire_approvals(at);
+        self.notify_settled_approvals(at);
         self.retry_approval_notices(at);
         sent += self.flush_retries(at);
         if self.store.is_none() {

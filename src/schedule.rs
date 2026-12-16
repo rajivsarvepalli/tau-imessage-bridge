@@ -57,7 +57,7 @@ impl Entry {
         repeats: &str,
     ) -> Entry {
         Entry {
-            id: entry_id(chat, at, words),
+            id: entry_id(chat, at, words, repeats, ask),
             chat: chat.to_string(),
             handle: handle.to_string(),
             contact: contact.to_string(),
@@ -141,12 +141,18 @@ pub fn normalize_repeats(text: &str) -> Result<String, String> {
 
 /// A short id from the thread, the time and the words, so two schedules for the same moment are
 /// still different rows and the same schedule typed twice is recognisably the same.
-pub fn entry_id(chat: &str, at: f64, words: &str) -> String {
+/// The `repeats` and `ask` are part of the identity: "standup at 7" once and "standup at 7 every day"
+/// are two different agreements that happen to share a first occurrence, and "standup at 7" *as a
+/// question* is a third — one sends words, the other runs a model and sends what it found. Hashing only
+/// the words made the second and third look like duplicates of the first and be silently dropped.
+pub fn entry_id(chat: &str, at: f64, words: &str, repeats: &str, ask: bool) -> String {
     use sha1::{Digest, Sha1};
     let mut hasher = Sha1::new();
     hasher.update(chat.as_bytes());
     hasher.update(format!("{:.0}", at).as_bytes());
     hasher.update(words.as_bytes());
+    hasher.update(repeats.as_bytes());
+    hasher.update(if ask { [1u8] } else { [0u8] });
     hasher
         .finalize()
         .iter()

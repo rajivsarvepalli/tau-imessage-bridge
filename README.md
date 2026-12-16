@@ -621,7 +621,7 @@ let bridge = Bridge::with_wiring(
 
 `send::Delivery` covers outbound text, tapbacks, the typing pulse and the Automation check, so a
 test — or a different transport — can record instead of sending. `agent::Harness` covers the model
-call. The suite is built entirely on those two: 672 tests, no Messages, no model, no network, and an
+call. The suite is built entirely on those two: 674 tests, no Messages, no model, no network, and an
 `IBRIDGE_TEST_GUARD` that makes any accidental spawn fail in milliseconds instead of an hour later.
 
 ## Updating
@@ -673,7 +673,7 @@ src/            config, db, state, agent, approval, react, send, media, schedule
 native/         ibreact.swift (tapbacks via Accessibility), ibridge_main.swift (bundle launcher)
 applescript/    send.applescript, attach.applescript, open.applescript
 rules/          operator.example.md — the system prompt, written by you
-tests/          672 tests: fakes for chat.db, the harness and Messages
+tests/          674 tests: fakes for chat.db, the harness and Messages
 scripts/        install.sh, uninstall.sh, build-react.sh, test.sh
 ```
 

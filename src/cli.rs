@@ -1207,7 +1207,7 @@ fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> 
         None => contact.name.clone(),
     };
     let entry = schedule::Entry {
-        id: schedule::entry_id(&guid, at, &words),
+        id: schedule::entry_id(&guid, at, &words, &repeats, ask),
         chat: guid.clone(),
         handle: handle.clone(),
         contact: label,
@@ -1228,8 +1228,24 @@ fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> 
         );
         return Ok(EXIT_CONFIG);
     }
+    // The same reminder twice is one reminder. Matching on the id alone would only catch two calls in
+    // the same second — the id hashes the time to the second — so the same words said again a moment
+    // later stored a second send for the same minute, and the operator got the text twice.
     if let Some(existing) = state.data.schedules.iter().find(|item| {
-        item.id == entry.id && (item.text == entry.text || item.prompt == entry.prompt)
+        // `what_it_sends` rather than comparing both fields: a text row and an ask row both have an
+        // empty one, so `item.prompt == entry.prompt` is true for any two texts and "call the
+        // dentist" would be swallowed as a duplicate of "standup".
+        let same_words = item.is_ask() == entry.is_ask()
+            && (if item.is_ask() {
+                item.prompt == entry.prompt
+            } else {
+                item.text == entry.text
+            });
+        item.id == entry.id
+            || (item.chat == entry.chat
+                && same_words
+                && item.repeats == entry.repeats
+                && (item.at - entry.at).abs() < 60.0)
     }) {
         println!(
             "already scheduled: {} {} to {} (id {})",
