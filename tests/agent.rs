@@ -14,7 +14,7 @@ use imessage_bridge::exec;
 use serde_json::json;
 use std::path::Path;
 use std::time::Duration;
-use support::{FRIEND, FRIEND_CHAT, FakeHarness, Fixture, fixture};
+use support::{FRIEND, FRIEND_CHAT, FakeHarness, Fixture, fixture, rules_file};
 
 fn msg(text: &str, rowid: i64) -> Msg {
     Msg {
@@ -828,13 +828,71 @@ fn the_prompt_ends_with_the_brevity_contract() {
     assert!(rendered.contains("two at most"), "{rendered}");
     assert!(tail.contains("plain text, no markdown"), "{tail}");
     assert!(
-        tail.contains("never open by restating what they wrote"),
+        tail.contains("Say the answer in the first five words"),
         "{tail}"
     );
     assert!(tail.contains("bare URL"), "{tail}");
     assert!(
         tail.trim_end().ends_with("answer NO_REPLY."),
         "the out is stated last of all: {tail}"
+    );
+}
+
+#[test]
+fn the_contract_names_the_things_to_delete_not_just_the_length() {
+    // "Be brief" is not an instruction a model can act on. Which sentences go is.
+    let f = fixture(json!({}));
+    let rendered = agent::tail(&f.config);
+    for named in [
+        "the opener",
+        "the process",
+        "the hedge",
+        "the closing offer",
+    ] {
+        assert!(rendered.contains(named), "{named} missing: {rendered}");
+    }
+}
+
+#[test]
+fn the_target_is_stated_in_words_as_well_as_characters() {
+    let f = fixture(json!({"reply": {"soft_max_chars": 240}}));
+    let rendered = agent::tail(&f.config);
+    assert!(rendered.contains("240 characters (40 words)"), "{rendered}");
+    assert_eq!(agent::word_target(240), 40);
+    // A target of zero characters would be an order to send nothing.
+    assert_eq!(agent::word_target(0), 1);
+}
+
+#[test]
+fn the_brevity_instruction_is_itself_brief() {
+    // A three-paragraph lecture about keeping it short is self-defeating, and it is easy to add a
+    // clause without noticing the instruction has doubled.
+    let f = fixture(json!({"reply": {"split_token": "\n---\n"}}));
+    let rendered = agent::tail(&f.config);
+    assert!(
+        rendered.chars().count() < 1200,
+        "the closing instruction has grown to {} characters",
+        rendered.chars().count()
+    );
+}
+
+#[test]
+fn the_shipped_rules_file_carries_the_same_contract() {
+    // The rules file is the system prompt; the tail is the last word. Both name the same deletions,
+    // so a model that reads one cannot miss the other.
+    let text = std::fs::read_to_string(rules_file()).expect("the shipped rules file");
+    for named in [
+        "The opener",
+        "The process",
+        "The restatement",
+        "The closing offer",
+        "before/afters",
+    ] {
+        assert!(text.contains(named), "{named} missing from the rules");
+    }
+    assert!(
+        text.contains("→ Failed on a health-check timeout"),
+        "the worked example went missing"
     );
 }
 
@@ -1199,7 +1257,7 @@ fn the_turn_states_the_budget_in_numbers() {
     }));
     let rendered = agent::tail(&f.config);
     assert!(
-        rendered.contains("200 characters is the target"),
+        rendered.contains("200 characters (33 words) is the target"),
         "{rendered}"
     );
     assert!(
