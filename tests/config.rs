@@ -1,7 +1,7 @@
 //! Porting notes: this file mirrors the Python suite's `tests/test_config.py`.
 mod support;
 
-use imessage_bridge::config::{Config, TAPBACKS, handle_key, slugify};
+use imessage_bridge::config::{self, Config, TAPBACKS, handle_key, slugify};
 use serde_json::json;
 use support::{FRIEND, OPERATOR, fixture, reload_with};
 
@@ -635,4 +635,27 @@ fn the_file_cap_is_clamped_to_something_sane() {
 fn an_attachment_is_bounded_by_the_same_size_cap_as_an_inbound_one() {
     let f = fixture(json!({"limits": {"max_attachment_mb": 3}}));
     assert_eq!(f.config.max_attachment_bytes, 3 * 1024 * 1024);
+}
+
+// -- what a turn's children can run ---------------------------------------
+
+#[test]
+fn an_explicit_ibridge_config_beats_the_one_that_was_loaded() {
+    let f = fixture(json!({}));
+    // Nothing set: children get the file this process actually read, which may be a relative path
+    // resolved against a different working directory than the turn's.
+    assert_eq!(
+        config::child_config_env(&f.config, None),
+        Some(("IBRIDGE_CONFIG".to_string(), f.path.clone()))
+    );
+    assert_eq!(
+        config::child_config_env(&f.config, Some("   ".to_string())),
+        Some(("IBRIDGE_CONFIG".to_string(), f.path.clone())),
+        "an empty value is not a choice"
+    );
+    // Already set by the launcher or the shell: theirs wins.
+    assert_eq!(
+        config::child_config_env(&f.config, Some("/elsewhere/config.json".to_string())),
+        None
+    );
 }

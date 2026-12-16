@@ -2417,3 +2417,284 @@ fn our_own_file_coming_back_is_not_read_as_a_handoff() {
     );
     assert!(h.state().paused_until(FRIEND_CHAT) <= imessage_bridge::paths::now());
 }
+
+// -- scheduled sends ------------------------------------------------------
+
+/// Put a schedule in state, as `bridge schedule` would. Eight arguments because a schedule has eight
+/// interesting properties and a builder would hide which test is about to make a claim on one.
+#[allow(clippy::too_many_arguments)]
+fn seed_schedule(
+    h: &mut Harness,
+    chat: &str,
+    handle: &str,
+    contact: &str,
+    seconds_out: f64,
+    text: &str,
+    prompt: &str,
+    repeats: &str,
+) -> String {
+    let at = imessage_bridge::paths::now() + seconds_out;
+    let ask = !prompt.is_empty();
+    let entry = imessage_bridge::schedule::Entry::new(
+        chat,
+        handle,
+        contact,
+        at,
+        if ask { prompt } else { text },
+        ask,
+        repeats,
+    );
+    let id = entry.id.clone();
+    h.bridge.state.data.schedules.push(entry);
+    let _ = h.bridge.state.save();
+    id
+}
+
+#[test]
+fn a_due_reminder_is_sent_and_gone() {
+    let mut h = Harness::new(json!({}));
+    let id = seed_schedule(
+        &mut h,
+        FRIEND_CHAT,
+        FRIEND,
+        "Friend",
+        -5.0,
+        "standup in 5",
+        "",
+        "",
+    );
+    assert_eq!(h.poll(), 1, "the scheduled send counts as delivered");
+    assert_eq!(
+        h.sent(),
+        vec![(FRIEND_CHAT.to_string(), "standup in 5".to_string())]
+    );
+    assert!(
+        h.bridge.state.data.schedules.is_empty(),
+        "{id} was left behind"
+    );
+    let event = h.last_event("schedule_fired");
+    assert_eq!(event["kind"], json!("text"), "{event}");
+    assert!(
+        event["late_seconds"].as_f64().unwrap_or(0.0) < 60.0,
+        "{event}"
+    );
+}
+
+#[test]
+fn a_scheduled_ask_asks_the_harness_at_the_time_and_sends_the_answer() {
+    let mut h = Harness::new(json!({}));
+    seed_schedule(
+        &mut h,
+        FRIEND_CHAT,
+        FRIEND,
+        "Friend",
+        -1.0,
+        "",
+        "what did the build do overnight?",
+        "",
+    );
+    h.poll();
+    let prompt = h.agent.last_prompt();
+    assert!(prompt.contains("Scheduled turn."), "{prompt}");
+    assert!(prompt.contains("Nothing has just arrived"), "{prompt}");
+    assert!(
+        prompt.contains("what did the build do overnight?"),
+        "{prompt}"
+    );
+    assert!(
+        !prompt.contains("<inbound"),
+        "a scheduled ask is not somebody else's message: {prompt}"
+    );
+    // The answer goes out through the ordinary path, so brevity and the rewrite pass apply to it.
+    assert_eq!(
+        h.sent().last().map(|(_, text)| text.as_str()),
+        Some("On it.")
+    );
+    assert_eq!(h.last_event("schedule_fired")["kind"], json!("ask"));
+}
+
+#[test]
+fn a_reminder_for_somebody_who_left_the_allowlist_is_dropped_not_sent() {
+    let mut h = Harness::new(json!({}));
+    seed_schedule(
+        &mut h,
+        "iMessage;-;+15550002222",
+        "+15550002222",
+        "Ex",
+        -1.0,
+        "old reminder",
+        "",
+        "",
+    );
+    h.poll_now();
+    assert!(h.sent().is_empty(), "a schedule texted a stranger");
+    assert!(h.bridge.state.data.schedules.is_empty());
+    assert_eq!(
+        h.last_event("schedule_dropped")["reason"],
+        json!("not on the allowlist any more")
+    );
+}
+
+#[test]
+fn a_paused_thread_holds_the_reminder_instead_of_losing_it() {
+    let mut h = Harness::new(json!({}));
+    let id = seed_schedule(&mut h, FRIEND_CHAT, FRIEND, "Friend", -1.0, "hi", "", "");
+    write_pause(&h.pause_file(), 60.0).expect("pause");
+    h.poll();
+    assert!(h.sent().is_empty(), "it sent while disarmed");
+    assert!(
+        h.bridge.state.data.schedules.iter().any(|row| row.id == id),
+        "the pause swallowed the reminder"
+    );
+}
+
+#[test]
+fn a_reminder_held_by_the_hourly_budget_is_not_eaten_by_it() {
+    // send_entry would drop it silently; the check happens first so the row stays pending.
+    let mut h = Harness::new(json!({"limits": {"max_replies_per_hour": 1}}));
+    h.outbound("a hand-written text, counted");
+    let id = seed_schedule(
+        &mut h,
+        FRIEND_CHAT,
+        FRIEND,
+        "Friend",
+        -1.0,
+        "meeting",
+        "",
+        "",
+    );
+    h.bridge.state.record_reply(FRIEND_CHAT);
+    h.bridge.state.record_reply(FRIEND_CHAT);
+    let _ = h.bridge.state.save();
+    h.poll();
+    assert!(
+        h.bridge.state.data.schedules.iter().any(|row| row.id == id),
+        "the budget destroyed the reminder: {:?}",
+        h.bridge.state.data.schedules
+    );
+    let held = h.last_event("schedule_held");
+    assert_eq!(
+        held["reason"],
+        json!("the hourly reply budget is spent"),
+        "{held}"
+    );
+}
+
+#[test]
+fn a_recurring_reminder_rearms_for_the_next_day() {
+    let mut h = Harness::new(json!({}));
+    let id = seed_schedule(
+        &mut h,
+        FRIEND_CHAT,
+        FRIEND,
+        "Friend",
+        -1.0,
+        "stretch",
+        "",
+        "daily",
+    );
+    h.poll();
+    let rows = &h.bridge.state.data.schedules;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].id, id);
+    assert_eq!(rows[0].fired, 1);
+    let ahead = rows[0].at - imessage_bridge::paths::now();
+    assert!(ahead > 86_000.0 && ahead <= 86_400.0, "{ahead}s ahead");
+    assert!(h.kinds().contains(&"schedule_rescheduled".to_string()));
+}
+
+#[test]
+fn a_missed_morning_fires_once_not_three_times() {
+    // The laptop was shut for two days: the re-armed entry lands in the future, once.
+    let mut h = Harness::new(json!({}));
+    seed_schedule(
+        &mut h,
+        FRIEND_CHAT,
+        FRIEND,
+        "Friend",
+        -2.5 * 86_400.0,
+        "standup",
+        "",
+        "daily",
+    );
+    h.poll();
+    let ahead = h.bridge.state.data.schedules[0].at - imessage_bridge::paths::now();
+    assert!(ahead > 0.0 && ahead <= 86_400.0, "{ahead}");
+    assert_eq!(
+        h.sent()
+            .iter()
+            .filter(|(_, text)| text == "standup")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn a_scheduled_ask_waits_its_turn_behind_a_running_one() {
+    let mut h = Harness::new(json!({"task": {"concurrency": 1}}));
+    h.agent.set_delay(700);
+    h.inbound("something long");
+    h.bridge.tick(&mut h.pending, false).expect("start");
+    assert!(h.bridge.has_turns_running());
+    let id = seed_schedule(
+        &mut h,
+        OPERATOR_CHAT,
+        OPERATOR,
+        "Me",
+        -1.0,
+        "",
+        "what is the build doing?",
+        "",
+    );
+    h.bridge.tick(&mut h.pending, false).expect("poll");
+    assert!(
+        h.bridge.state.data.schedules.iter().any(|row| row.id == id),
+        "the ask fired anyway, over the concurrency cap"
+    );
+    assert_eq!(h.agent.turn_calls().len(), 1);
+    run_until_idle(&mut h);
+    assert_eq!(h.agent.turn_calls().len(), 2, "and then it ran");
+}
+
+#[test]
+fn a_due_schedule_fires_even_when_chat_db_cannot_be_read() {
+    // Delivering needs Messages, not Apple's store. Losing Full Disk Access must not quietly eat the
+    // reminders the operator set up.
+    let mut fake = FakeDatabase::new();
+    fake.chat(FRIEND, FRIEND_CHAT, "", 1);
+    let f = fixture_with_db(
+        json!({}),
+        &Path::new(&fake.path)
+            .join("moved-away.db")
+            .to_string_lossy(),
+    );
+    let delivery = RecordingDelivery::new();
+    let agent = Arc::new(FakeHarness::new("On it."));
+    let mut bridge = Bridge::with_wiring(
+        f.config.clone(),
+        State::open(&support::state_path(&f), false),
+        Options::default(),
+        Arc::clone(&delivery) as Arc<dyn Delivery + Send + Sync>,
+        Arc::clone(&agent) as Arc<dyn HarnessTrait + Send + Sync>,
+    );
+    let mut entry = imessage_bridge::schedule::Entry::new(
+        FRIEND_CHAT,
+        FRIEND,
+        "Friend",
+        imessage_bridge::paths::now() - 1.0,
+        "the kettle",
+        false,
+        "",
+    );
+    entry.id = "cafe01".to_string();
+    bridge.state.data.schedules.push(entry);
+    let _ = bridge.state.save();
+    let outcome = bridge.tick(&mut HashMap::new(), false);
+    assert!(outcome.is_err(), "an absent chat.db is still reported");
+    assert_eq!(
+        delivery.sent(),
+        vec![(FRIEND_CHAT.to_string(), "the kettle".to_string())],
+        "the reminder was not delivered"
+    );
+    drop(f);
+}

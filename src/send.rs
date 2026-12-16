@@ -202,7 +202,7 @@ impl Messenger {
         }
     }
 
-    /// The exact argv [`send_file`] will run, factored out so the attachment path is testable
+    /// The exact argv [`Self::send_file`] will run, factored out so the attachment path is testable
     /// without Messages.
     pub fn send_file_argv(
         &self,

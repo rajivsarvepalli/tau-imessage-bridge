@@ -394,6 +394,45 @@ it in the session would mix a throwaway classification into the real history. An
 answers that is not clearly one of the six is treated as no answer, and the regex read is used
 instead — a hedged reaction is worse than a fallback.
 
+## Scheduling
+
+The bridge can start a conversation, not only finish one:
+
+```sh
+bridge schedule "7am" "standup"                      # send these words at 07:00
+bridge schedule "tomorrow 9" "what broke?" --ask     # ask the harness then, send what it answers
+bridge schedule "morning" "stretch" --every daily --contact Dana
+bridge schedules                                     # what is pending, soonest first
+bridge unschedule 8f21c0                             # or `unschedule all`
+```
+
+`--ask` is the difference between a reminder and a task. Words are stored and sent; a question is
+stored and answered *at the time*, which is the only way "tell me what the build did overnight" can
+mean anything. An ask runs as an ordinary turn — brevity contract, rewrite pass, `ATTACH` files and
+the hourly budget all apply — so it costs a model call and can fail like one.
+
+The time is read from what people type, against the machine's local clock: `20m`, `in 3 hours`,
+`18:30`, `7pm`, `7:30 am`, `morning`, `noon`, `tonight`, `midnight`, `tomorrow 9`, `friday`,
+`next monday 09:00`, `2027-01-04 07:30`. It refuses rather than guessing — a reminder that silently
+becomes the wrong hour is worse than a command that says what it accepts — and a bare clock time that
+has already gone by means tomorrow. A date with no clock time means 09:00, because nobody means
+midnight.
+
+Schedules live in `state.json`, which is what makes them survive a restart, a closed laptop and a
+crash — the three things a reminder is most likely to be wrong about. A recurring one is re-armed
+when it fires and skips the occurrences it missed, so two lost mornings produce one message, not two.
+Three things can hold one instead of firing it, and all three leave it pending rather than losing it:
+the thread is paused, the hourly reply budget is spent, or (for an ask) every turn slot is busy.
+
+Delivery needs Messages, not `chat.db`: a bridge that has lost Full Disk Access still fires what is
+due. And a schedule for a contact who has since left the allowlist is dropped with a log line rather
+than texted to a stranger — the allowlist is checked when the reminder is created *and* again when it
+fires.
+
+Operator's turns are told this exists, so "remind me at 5 to call the dentist" works from a text. The
+hint is only in the prompt for `tier=operator`: scheduling is a change to what this machine sends to
+people.
+
 ## Commands
 
 ```
@@ -406,6 +445,8 @@ bridge status [--json]         watermark, stats, threads, running turns, what is
 bridge logs [-n 25] [--grep x]  also reads rolled copies, back as far as you ask
 bridge ask "<text>" [--contact C] [--fresh] [--show-prompt]
 bridge send <chat-or-handle> <text…> [--file path]
+bridge schedule <when> <words…> [--ask] [--contact C] [--every daily]
+bridge schedules | unschedule <id|all>
 bridge workspace [--prune N [--yes]]  thread directories: sizes, ages, clearing the stale ones
 bridge react <chat> <tapback> [--match text] [--list]
 bridge pause|resume [--chat C] [--seconds N]
@@ -496,7 +537,7 @@ Your Messages history is untouched: the bridge never wrote to it.
 ## Layout
 
 ```
-src/            config, db, state, agent, react, send, media, grant, probe, doctor, daemon, cli
+src/            config, db, state, agent, react, send, media, schedule, workspace, grant, probe, doctor, daemon, cli
 native/         ibreact.swift (tapbacks via Accessibility), ibridge_main.swift (bundle launcher)
 applescript/    send.applescript, attach.applescript, open.applescript
 rules/          operator.example.md — the system prompt, written by you

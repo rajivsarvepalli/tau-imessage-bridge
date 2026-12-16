@@ -25,11 +25,11 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::agent::{self, Harness, Subprocess, Turn};
-use crate::config::{Config, TAPBACKS};
+use crate::config::{self, Config, TAPBACKS};
 use crate::daemon::{Bridge, Options};
 use crate::db::{self, ChatStore, Msg};
 use crate::logging::clip;
-use crate::{doctor, grant, logging, probe, send, state, workspace};
+use crate::{doctor, grant, logging, probe, schedule, send, state, workspace};
 
 /// Process exit codes. Each one is a different thing to fix, which is why they are not all 1.
 pub const EXIT_CONFIG: i32 = 2;
@@ -167,6 +167,18 @@ pub enum Command {
         #[arg(long = "pane", value_parser = ["", "read", "automation", "accessibility"], default_value = "")]
         pane: String,
     },
+    /// Send a text at a time, or ask the harness then. Needs a thread on the allowlist.
+    Schedule(ScheduleOptions),
+    /// What is scheduled, soonest first.
+    Schedules {
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Cancel a scheduled send by its id, or all of them.
+    Unschedule {
+        /// The id from `bridge schedules`, or `all`.
+        id: String,
+    },
     /// Paths the bridge uses, for scripts and bug reports.
     Where,
     /// The per-thread working directories: what is in them and how big they are.
@@ -185,6 +197,29 @@ pub enum Command {
         /// Path to the .app. Defaults to the one in config.json.
         app: Option<String>,
     },
+}
+
+/// Everything `bridge schedule` is given: a time, words, and who they are for.
+#[derive(Debug, Args, Default, Clone)]
+pub struct ScheduleOptions {
+    /// When: "7am", "20m", "tomorrow 9", "18:30", "friday", "2027-01-04 07:30".
+    pub when: String,
+    /// The message, or the question to ask when --ask is set.
+    pub text: Vec<String>,
+    /// Handle or name of the contact to send to. Defaults to the operator's own thread.
+    #[arg(long = "contact", default_value = "")]
+    pub contact: String,
+    /// Chat guid, when the handle is not enough.
+    #[arg(long = "chat", default_value = "")]
+    pub chat: String,
+    /// Ask the harness this at the time and send what it answers, instead of sending these words.
+    #[arg(long = "ask")]
+    pub ask: bool,
+    /// Repeat: hourly, daily or weekly.
+    #[arg(long = "every", default_value = "")]
+    pub every: String,
+    #[arg(long = "json")]
+    pub json: bool,
 }
 
 /// Everything `bridge probe` can be asked to exercise.
@@ -236,6 +271,17 @@ pub fn run(cli: Cli) -> i32 {
     // Set before anything logs, so `logging.level` is honoured by the command that reads the log
     // too — otherwise `bridge logs` at level=error would still print what it wrote yesterday.
     logging::set_level(logging::Level::parse(&config.log_level));
+    // Point `IBRIDGE_CONFIG` at the file that was actually loaded, unless the environment already
+    // says so. The bridge's own CLI is what a turn uses to schedule something, and a `bridge
+    // schedule` run from inside a thread's working directory would otherwise look for config.json
+    // next to the transcript and find nothing.
+    if let Some((key, value)) =
+        config::child_config_env(&config, std::env::var("IBRIDGE_CONFIG").ok())
+    {
+        // SAFETY: this runs once, in the CLI entry point, before the daemon spawns any thread and
+        // while nothing else is reading the environment.
+        unsafe { std::env::set_var(key, value) };
+    }
     // The bundle's launcher passes no subcommand at all, and what it wants is the daemon.
     let command = cli.command.unwrap_or(Command::Run(TurnFlags::default()));
     let harness: Box<dyn Harness> = Box::new(Subprocess);
@@ -329,6 +375,9 @@ fn dispatch(config: Config, command: Command, harness: &dyn Harness) -> Result<i
         Command::Probe(options) => cmd_probe(config, options),
         Command::Rewind { rows, to, yes } => cmd_rewind(config, rows, to, yes),
         Command::Grant { pane } => cmd_grant(config, pane),
+        Command::Schedule(options) => cmd_schedule(config, options),
+        Command::Schedules { json } => cmd_schedules(config, json),
+        Command::Unschedule { id } => cmd_unschedule(config, id),
         Command::Where => cmd_where(config),
         Command::Workspace { prune, yes, json } => cmd_workspace(config, prune, yes, json),
         Command::Identity { app } => cmd_identity(config, app),
@@ -359,8 +408,18 @@ fn cmd_once(config: Config, flags: TurnFlags) -> Result<i32, Error> {
     logging::tidy(&config);
     let _lock = lock(&config, false)?;
     let mut bridge = bridge(&config, &flags, false);
-    bridge.open()?;
-    let sent = bridge.tick(&mut Default::default(), true)?;
+    let open_error = bridge.open().err().map(|exc| exc.to_string());
+    // The poll needs chat.db; delivering does not. Run the tick even when the store could not be
+    // opened, so a queued reply, a due reminder and an answer that came back on a worker still go
+    // out — and report the database afterwards rather than instead.
+    let sent = bridge
+        .tick(&mut Default::default(), true)
+        .unwrap_or_else(|exc| {
+            if open_error.is_none() {
+                eprintln!("poll failed: {exc}");
+            }
+            0
+        });
     logging::log(
         &config.log_dir,
         "info",
@@ -371,7 +430,13 @@ fn cmd_once(config: Config, flags: TurnFlags) -> Result<i32, Error> {
         ],
     );
     println!("{} turn(s) handled, watermark {}", sent, bridge.watermark());
-    Ok(0)
+    match open_error {
+        Some(exc) => {
+            eprintln!("{exc}");
+            Ok(EXIT_DATABASE)
+        }
+        None => Ok(0),
+    }
 }
 
 fn cmd_dry_run(config: Config, flags: TurnFlags, replay: i64) -> Result<i32, Error> {
@@ -488,6 +553,21 @@ fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
         "threads": state.data.threads,
         "replies_last_hour": replies_last_hour,
         "running": state.data.running,
+        "schedules": state
+            .data
+            .schedules
+            .iter()
+            .map(|row| {
+                json!({
+                    "id": row.id, "at": row.at, "when": schedule::clock(row.at),
+                    "contact": row.contact, "ask": row.is_ask(), "repeats": row.repeats,
+                    "fired": row.fired,
+                    // A short preview, because `status --json` is what a check-the-bridge-before-bed
+                    // script reads, and "what did I ask it to send" is the question.
+                    "text": clip(if row.is_ask() { &row.prompt } else { &row.text }, 60),
+                })
+            })
+            .collect::<Vec<_>>(),
     });
     if as_json {
         println!(
@@ -578,6 +658,17 @@ fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
         }
     }
     println!("paused:       {}", if paused { "yes" } else { "no" });
+    if !state.data.schedules.is_empty() {
+        let mut soonest = state.data.schedules.clone();
+        soonest.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+        let first = &soonest[0];
+        println!(
+            "scheduled:    {} pending, next {} to {} (`bridge schedules`)",
+            soonest.len(),
+            schedule::clock(first.at),
+            clip(&first.contact, 24)
+        );
+    }
     // Turns run beside the loop, so "is it working or is it stuck" is a question the daemon can now
     // answer from another process. Each row says how far in it is and how to call it off.
     let running: Vec<&Value> = state
@@ -892,6 +983,294 @@ fn cmd_where(config: Config) -> Result<i32, Error> {
         let label = format!("{key}:");
         println!("{label:<19} {value}");
     }
+    Ok(0)
+}
+
+/// Put a send on the calendar.
+///
+/// The state file is written directly rather than through a request file like `PROBE`: a schedule is
+/// data, not an action the daemon's own permissions are needed for, and the loop re-reads
+/// `state.json` on every tick.
+fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> {
+    let ScheduleOptions {
+        when,
+        text,
+        contact,
+        chat,
+        ask,
+        every,
+        json,
+    } = options;
+    let words = text.join(" ").trim().to_string();
+    if words.is_empty() {
+        eprintln!("nothing to schedule: give the words to send, or the question to ask with --ask");
+        return Ok(EXIT_CONFIG);
+    }
+    if !config.state_dir_is_writable() {
+        eprintln!(
+            "state is not writable at {}; the daemon cannot fire what it cannot read back",
+            config.state_dir
+        );
+        return Ok(EXIT_CONFIG);
+    }
+    let at = match schedule::parse_when(&when, crate::paths::now()) {
+        Ok(at) => at,
+        Err(exc) => {
+            eprintln!("{exc}");
+            return Ok(EXIT_CONFIG);
+        }
+    };
+    let repeats = match schedule::normalize_repeats(&every) {
+        Ok(unit) => unit,
+        Err(exc) => {
+            eprintln!("{exc}");
+            return Ok(EXIT_CONFIG);
+        }
+    };
+    // The allowlist is checked at creation *and* at delivery: a schedule must never be able to text
+    // somebody who was not on it, even if the row is deleted before the time comes. And a name that
+    // does not match is an error, never a silent fallback to the operator — a typo in --contact that
+    // sends your reminder to the wrong person is worse than a command that refuses.
+    let named = !contact.trim().is_empty() || !chat.trim().is_empty();
+    let chosen = if !contact.trim().is_empty() {
+        let lowered = contact.trim().to_lowercase();
+        config.contact_by_handle(&contact).cloned().or_else(|| {
+            config
+                .contacts
+                .iter()
+                .find(|entry| !entry.name.is_empty() && entry.name.to_lowercase() == lowered)
+                .cloned()
+        })
+    } else if !chat.trim().is_empty() {
+        config
+            .contacts
+            .iter()
+            .find(|entry| entry.matches_chat(chat.trim()))
+            .cloned()
+    } else {
+        // Nothing named: the operator's own thread, which is what "remind me" means.
+        config.operator_contact().cloned()
+    };
+    let Some(contact) = chosen else {
+        if named {
+            eprintln!(
+                "{} is not on the allowlist, so nothing will be sent to it. `bridge chats` lists \
+                 the threads Messages knows, and `bridge contacts` shows the allowlist.",
+                if contact.trim().is_empty() {
+                    format!("chat {chat:?}")
+                } else {
+                    format!("{contact:?}")
+                }
+            );
+        } else {
+            eprintln!(
+                "no operator contact in the allowlist to remind: pass --contact NAME or --chat GUID."
+            );
+        }
+        return Ok(EXIT_CONFIG);
+    };
+    if !contact.enabled {
+        eprintln!("{} is disabled in the allowlist", contact.name);
+        return Ok(EXIT_CONFIG);
+    }
+    let guid = if chat.is_empty() {
+        contact.chat_guids.first().cloned().unwrap_or_else(|| {
+            format!(
+                ";-;{}",
+                contact.handles.first().cloned().unwrap_or_default()
+            )
+        })
+    } else {
+        chat.clone()
+    };
+    let handle = contact.handles.first().cloned().unwrap_or_default();
+    let entry = schedule::Entry {
+        id: schedule::entry_id(&guid, at, &words),
+        chat: guid.clone(),
+        handle: handle.clone(),
+        contact: contact.name.clone(),
+        at,
+        text: if ask { String::new() } else { words.clone() },
+        prompt: if ask { words.clone() } else { String::new() },
+        repeats: repeats.clone(),
+        created: crate::paths::now(),
+        fired: 0,
+    };
+    let mut state = state::State::open(&state_path(&config, false), false);
+    if state.data.schedules.len() >= config.schedule_max_active {
+        eprintln!(
+            "{} scheduled sends are already pending (the cap is task.max_scheduled = {}).              Cancel one with `bridge unschedule <id>`.",
+            state.data.schedules.len(),
+            config.schedule_max_active
+        );
+        return Ok(EXIT_CONFIG);
+    }
+    if let Some(existing) = state.data.schedules.iter().find(|item| {
+        item.id == entry.id && (item.text == entry.text || item.prompt == entry.prompt)
+    }) {
+        println!(
+            "already scheduled: {} {} to {} (id {})",
+            schedule::clock(existing.at),
+            existing.contact,
+            if existing.is_ask() {
+                "an ask"
+            } else {
+                "a text"
+            },
+            existing.id
+        );
+        return Ok(0);
+    }
+    state.data.schedules.push(entry.clone());
+    state.save()?;
+    let now = crate::paths::now();
+    if json {
+        println!(
+            "{}",
+            json!({
+                "id": entry.id, "at": entry.at, "when": schedule::clock(at),
+                "contact": entry.contact, "chat": guid, "handle": handle,
+                "ask": ask, "repeats": repeats, "text": if ask { entry.prompt } else { entry.text },
+            })
+        );
+    } else {
+        println!(
+            "{} — {} {} to {} ({})",
+            entry.id,
+            schedule::clock(at),
+            if ask {
+                "ask and send the answer"
+            } else {
+                "send"
+            },
+            entry.contact,
+            schedule::describe(at, now),
+        );
+        println!("{}", if ask { words } else { words.clone() });
+        if !repeats.is_empty() {
+            println!(
+                "repeats {repeats}; cancel with `bridge unschedule {}`",
+                entry.id
+            );
+        } else {
+            println!("cancel with `bridge unschedule {}`", entry.id);
+        }
+    }
+    Ok(0)
+}
+
+/// What is pending, soonest first.
+fn cmd_schedules(config: Config, json: bool) -> Result<i32, Error> {
+    let state = state::State::open(&state_path(&config, false), false);
+    let now = crate::paths::now();
+    let mut rows = state.data.schedules.clone();
+    rows.sort_by(|a, b| a.at.partial_cmp(&b.at).unwrap_or(std::cmp::Ordering::Equal));
+    if json {
+        let list: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "id": row.id, "at": row.at, "when": schedule::clock(row.at),
+                    "in": schedule::describe(row.at, now), "contact": row.contact,
+                    "chat": row.chat, "ask": row.is_ask(), "repeats": row.repeats,
+                    "fired": row.fired, "text": if row.is_ask() { &row.prompt } else { &row.text },
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({ "schedules": list, "cap": config.schedule_max_active })
+        );
+        return Ok(0);
+    }
+    if rows.is_empty() {
+        println!("nothing scheduled. `bridge schedule \"20m\" \"standup\"` to add one.");
+        return Ok(0);
+    }
+    println!(
+        "{:<8} {:<18} {:>10} {:<14} what",
+        "id", "when", "in", "contact"
+    );
+    for row in &rows {
+        println!(
+            "{:<8} {:<18} {:>10} {:<14} {}",
+            row.id,
+            schedule::clock(row.at),
+            schedule::describe(row.at, now),
+            clip(&row.contact, 14),
+            clip(
+                &if row.is_ask() {
+                    format!("ask: {}", row.prompt)
+                } else {
+                    row.text.clone()
+                },
+                60
+            ),
+        );
+        if !row.repeats.is_empty() {
+            println!(
+                "{:<8} repeats {}, fired {} time(s)",
+                "", row.repeats, row.fired
+            );
+        }
+    }
+    println!(
+        "\n{} pending (cap {}); the daemon fires them on its next poll after the time.",
+        rows.len(),
+        config.schedule_max_active
+    );
+    Ok(0)
+}
+
+/// Cancel one scheduled send, or every one.
+fn cmd_unschedule(config: Config, id: String) -> Result<i32, Error> {
+    let mut state = state::State::open(&state_path(&config, false), false);
+    let wanted = id.trim().to_lowercase();
+    let before = state.data.schedules.len();
+    let removed: Vec<schedule::Entry> = if wanted == "all" {
+        let all = state.data.schedules.clone();
+        state.data.schedules.clear();
+        all
+    } else {
+        let hits: Vec<schedule::Entry> = state
+            .data
+            .schedules
+            .iter()
+            .filter(|row| row.id.starts_with(wanted.as_str()))
+            .cloned()
+            .collect();
+        if hits.len() > 1 {
+            eprintln!(
+                "{:?} matches {} schedules — use a longer id:\n{}",
+                id,
+                hits.len(),
+                hits.iter()
+                    .map(|row| format!("  {} {}", row.id, schedule::clock(row.at)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            return Ok(EXIT_CONFIG);
+        }
+        state
+            .data
+            .schedules
+            .retain(|row| !row.id.starts_with(wanted.as_str()));
+        hits
+    };
+    if removed.is_empty() {
+        println!("nothing scheduled with id {id:?}. `bridge schedules` lists what is pending.");
+        return Ok(1);
+    }
+    state.save()?;
+    for row in &removed {
+        println!(
+            "cancelled {} — {} to {}",
+            row.id,
+            schedule::clock(row.at),
+            row.contact
+        );
+    }
+    println!("{} of {} removed", removed.len(), before);
     Ok(0)
 }
 

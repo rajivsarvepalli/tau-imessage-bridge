@@ -715,6 +715,182 @@ impl Bridge {
         sent
     }
 
+    /// Fire the scheduled sends that are due, oldest first.
+    ///
+    /// Three things decide whether one fires: the thread is still allowlisted (a reminder for
+    /// somebody the operator has since removed must not text a stranger), the thread is not paused,
+    /// and — for a scheduled *ask* — there is a free turn slot, because a 9am job should wait a tick
+    /// rather than run alongside three others. Held entries stay in the queue and fire on a later
+    /// tick; nothing is consumed by an attempt that did not happen.
+    fn fire_schedules(&mut self, at: f64) -> usize {
+        let mut due: Vec<(f64, String)> = self
+            .state
+            .data
+            .schedules
+            .iter()
+            .filter(|entry| entry.due(at))
+            .map(|entry| (entry.at, entry.id.clone()))
+            .collect();
+        due.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        let any_due = !due.is_empty();
+        let mut sent = 0;
+        for (_, id) in due {
+            let Some(index) = self
+                .state
+                .data
+                .schedules
+                .iter()
+                .position(|entry| entry.id == id)
+            else {
+                continue;
+            };
+            let entry = self.state.data.schedules[index].clone();
+            let Some(contact) = self.config.contact_for(&entry.handle, &entry.chat).cloned() else {
+                self.state.data.schedules.remove(index);
+                self.state.stat("schedules_dropped", 1);
+                log(
+                    &self.config.log_dir,
+                    "warn",
+                    "schedule_dropped",
+                    vec![
+                        ("id", json!(entry.id)),
+                        ("chat", json!(entry.chat)),
+                        ("reason", json!("not on the allowlist any more")),
+                    ],
+                );
+                continue;
+            };
+            let chat = if entry.chat.is_empty() {
+                match contact.chat_guids.first() {
+                    Some(guid) => guid.clone(),
+                    None => format!(
+                        ";-;{}",
+                        contact.handles.first().cloned().unwrap_or_default()
+                    ),
+                }
+            } else {
+                entry.chat.clone()
+            };
+            if self.paused(&chat, at) {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "schedule_held",
+                    vec![("id", json!(entry.id)), ("chat", json!(chat))],
+                );
+                continue;
+            }
+            let mut pending = Pending::new(&chat, contact.clone(), &entry.handle, at);
+            pending.messages.push(Msg {
+                chat_guid: chat.clone(),
+                handle: entry.handle.clone(),
+                text: entry.text.clone(),
+                ..Default::default()
+            });
+
+            // The hourly budget applies to a scheduled send exactly as it does to a reply — and it
+            // is checked *here*, before the entry is consumed. `send_entry` would silently drop it
+            // and the reminder would be gone with only a log line to show it was ever meant to
+            // happen. Held instead, so it goes out when the hour has room.
+            if self.state.replies_last_hour(&chat) >= self.config.max_replies_per_hour as usize {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "schedule_held",
+                    vec![
+                        ("id", json!(entry.id)),
+                        ("chat", json!(chat)),
+                        ("reason", json!("the hourly reply budget is spent")),
+                    ],
+                );
+                continue;
+            }
+            let kind;
+            if entry.is_ask() {
+                if self.in_flight.len() >= self.config.task_concurrency {
+                    log(
+                        &self.config.log_dir,
+                        "info",
+                        "schedule_held",
+                        vec![
+                            ("id", json!(entry.id)),
+                            ("chat", json!(chat)),
+                            ("reason", json!("every turn slot is busy")),
+                        ],
+                    );
+                    continue;
+                }
+                kind = "ask";
+                let prompt =
+                    agent::build_scheduled_prompt(&self.config, &contact, &entry.prompt, entry.at);
+                let turn_number = self.state.bump(&chat, "turns");
+                let prepared = PreparedTurn {
+                    chat_guid: chat.clone(),
+                    contact: contact.clone(),
+                    prompt,
+                    turn_number,
+                    continue_session: turn_number > 1,
+                    plan: String::new(),
+                    fake_reply: self.options.fake_reply.clone(),
+                    typing_indicator: false,
+                    typing_interval: self.config.typing_interval,
+                };
+                self.last_turn.insert(chat.clone(), at);
+                self.spawn(pending, prepared);
+            } else {
+                kind = "text";
+                let text = entry.text.clone();
+                self.send_entry(&pending, &text);
+                sent += 1;
+            }
+            self.state.stat("schedules", 1);
+            log(
+                &self.config.log_dir,
+                "info",
+                "schedule_fired",
+                vec![
+                    ("id", json!(entry.id)),
+                    ("chat", json!(chat)),
+                    ("kind", json!(kind)),
+                    ("late_seconds", json!((at - entry.at).round())),
+                    ("fired_before", json!(entry.fired)),
+                ],
+            );
+
+            let mut entry = entry;
+            entry.fired += 1;
+            let repeats = entry.advance(at);
+            let position = self
+                .state
+                .data
+                .schedules
+                .iter()
+                .position(|item| item.id == entry.id);
+            match (repeats, position) {
+                (true, Some(index)) => {
+                    log(
+                        &self.config.log_dir,
+                        "info",
+                        "schedule_rescheduled",
+                        vec![
+                            ("id", json!(entry.id)),
+                            ("next", json!(crate::schedule::clock(entry.at))),
+                        ],
+                    );
+                    self.state.data.schedules[index] = entry;
+                }
+                (false, Some(index)) => {
+                    self.state.data.schedules.remove(index);
+                }
+                _ => {}
+            }
+        }
+        if any_due {
+            let _ = self.state.save();
+        }
+        sent
+    }
+
     /// One pass of the loop. Public because `bridge once` and any embedder call it directly.
     pub fn tick(
         &mut self,
@@ -722,17 +898,13 @@ impl Bridge {
         once: bool,
     ) -> Result<usize, db::DatabaseUnavailable> {
         let at = now();
-        // Log housekeeping before anything that could bail out: a bridge with no Full Disk Access
-        // still writes its log, and "the db is unreadable" is exactly when a bounded log matters.
-        // Cheap, and it is what keeps a bridge that runs for a year from filling the disk with its
-        // own handwriting.
+        // Housekeeping first, before anything that could bail out: a bridge with no Full Disk
+        // Access still writes a log, and tidying it is the one thing that must not depend on the
+        // database it cannot read.
         logging::tidy(&self.config);
         // Diagnostics run even while disarmed: that is the state you install into.
         self.maybe_probe();
         self.maybe_rewind();
-        if self.store.is_some() {
-            self.flush_retries(at);
-        }
         if !self.options.dry_run && pause_active(&self.pause_file, Some(at)) {
             // A rehearsal sends nothing, so the arm/disarm switch does not apply to it.
             if !self.paused_logged {
@@ -748,13 +920,16 @@ impl Bridge {
             return Ok(0);
         }
         self.paused_logged = false;
+        // Everything that needs only Messages happens before opening chat.db: an answer that came
+        // back on a worker, a reminder that is due, and a reply that has been waiting to be
+        // delivered. A bridge that has lost Full Disk Access can still deliver the three of them,
+        // and "no messages can arrive" is exactly when a scheduled send matters most.
+        let mut sent = self.reap_in_flight(at);
+        sent += self.fire_schedules(at);
+        sent += self.flush_retries(at);
         if self.store.is_none() {
             self.open()?;
         }
-
-        // Answers that came back while we were elsewhere are delivered before anything new is
-        // started, so the thread that has been waiting longest hears from us first.
-        let mut sent = self.reap_in_flight(at);
         self.collect(pending, at);
         if once {
             // A single poll has no "wait and see if more arrives"; answer what landed.
