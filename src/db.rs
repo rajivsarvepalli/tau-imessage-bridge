@@ -504,13 +504,24 @@ impl ChatStore {
     fn mentions(&self, rowid: i64) -> Vec<String> {
         // No `message_infos` table (pre-Monterey) means prepare fails, which reads as "nobody was
         // mentioned" — the safe direction for a bridge that would otherwise speak unprompted.
+        // Some stores keep `data` as BLOB and some as TEXT, and rusqlite will not read one as the
+        // other, so the closure accepts either. Reading only one would turn mentions silently off on
+        // the machines that stored it the other way — indistinguishable from "nobody was mentioned".
         let raw: Option<Vec<u8>> =
             self.conn
                 .prepare(SELECT_MENTIONS)
                 .ok()
                 .and_then(|mut statement| {
                     statement
-                        .query_row([rowid], |row| row.get::<_, Option<Vec<u8>>>(0))
+                        .query_row([rowid], |row| {
+                            let blob = row.get::<_, Option<Vec<u8>>>(0).ok().flatten();
+                            Ok(blob.or_else(|| {
+                                row.get::<_, Option<String>>(0)
+                                    .ok()
+                                    .flatten()
+                                    .map(String::into_bytes)
+                            }))
+                        })
                         .ok()
                         .flatten()
                 });

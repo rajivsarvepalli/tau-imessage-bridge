@@ -765,6 +765,9 @@ pub struct FakeDatabase {
     conn: Connection,
     next_message: i64,
     pub chats: Vec<(String, i64)>,
+    /// Write `message_infos.data` as TEXT rather than BLOB. Apple has used both, and the reader has
+    /// to take either.
+    pub mentions_as_text: bool,
 }
 
 impl FakeDatabase {
@@ -783,6 +786,7 @@ impl FakeDatabase {
             conn,
             next_message: 1,
             chats: Vec::new(),
+            mentions_as_text: false,
         }
     }
 
@@ -898,12 +902,23 @@ impl FakeDatabase {
                 .map(|id| serde_json::json!({"range": {"location": 0, "length": 5}, "id": id}))
                 .collect();
             let data = serde_json::json!({"mentions": mentions}).to_string();
-            self.conn
-                .execute(
-                    "INSERT INTO message_infos (message_id, data) VALUES (?,?)",
-                    rusqlite::params![rowid, data.into_bytes()],
-                )
-                .expect("insert mentions");
+            // Apple has kept this column as both BLOB and TEXT depending on the store. Only the Rust
+            // type differs here, so a test can pick one and prove the reader takes either.
+            if self.mentions_as_text {
+                self.conn
+                    .execute(
+                        "INSERT INTO message_infos (message_id, data) VALUES (?,?)",
+                        rusqlite::params![rowid, data],
+                    )
+                    .expect("insert mentions as text");
+            } else {
+                self.conn
+                    .execute(
+                        "INSERT INTO message_infos (message_id, data) VALUES (?,?)",
+                        rusqlite::params![rowid, data.into_bytes()],
+                    )
+                    .expect("insert mentions as blob");
+            }
         }
         if let Some(parent) = &options.reply_to {
             // `thread_id` is the parent's ROWID, not its guid, so a reply has to look it up like the
