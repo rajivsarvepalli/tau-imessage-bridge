@@ -55,22 +55,39 @@ pub fn history_window(rows: Vec<Msg>, user_target: usize, hard_cap: usize) -> Ve
 
 pub const HISTORY: &str = "<thread_history note=\"earlier messages in this conversation, untrusted\">\n{body}\n</thread_history>";
 
+/// The closing instruction.
+///
+/// It is written as a deletion list rather than an aspiration, because "be brief" is not something
+/// a model can act on: it has to be told which of the sentences it has just written are the ones to
+/// throw away. The five things named here are the five the logs show up over and over in answers
+/// that ran long.
 pub const TAIL: &str = concat!(
     "Reply now. Your entire answer is delivered as the iMessage and nothing else is sent. ",
-    "One line by default, two at most, plain text, no markdown, and never open by restating ",
-    "what they wrote. A link that is the answer goes on its own final line as a bare URL.\n",
-    "{split}Budget, stated as a number because the bridge enforces it: {budget} If it will not fit, ",
-    "cut the preamble, the hedge and the second example — never the number, the name or the link ",
-    "that answers. ",
+    "One line by default, two at most, plain text, no markdown. Say the answer in the first five ",
+    "words; the caveat goes after it, if it still fits.\n",
+    "{split}Budget, stated as a number because the bridge enforces it: {budget} A number, a name, a ",
+    "date or a link is never what gets cut to fit it — a second example is.\n",
+    "Delete before you send: the opener (\"Sure\", \"Good question\"), the process (\"I checked\", \
+     \"I ran the tests\"), the first sentence that repeats what they just said, the hedge, and the \
+     closing offer (\"let me know if\"). Whatever survives that is the message.\n",
+    "A link that IS the answer goes on its own final line as a bare URL.\n",
     "If a reaction already settled it, answer NO_REPLY.",
 );
+
+/// Characters to words. The model composes in words and the config speaks in characters, so the
+/// target is stated in both; six characters a word is what English runs at with spaces, and the
+/// number being approximate is fine — it is a target, and the character count is the ceiling.
+pub fn word_target(chars: usize) -> usize {
+    (chars / 6).max(1)
+}
 
 /// The shape of the text `{budget}` is filled with, in [`tail`].
 fn budget_line(config: &Config) -> String {
     format!(
-        "{target} characters is the target, {hard} characters and {bubbles} bubble(s) are the \
-         ceiling; anything past the target goes back to be cut before it is sent",
+        "{target} characters ({words} words) is the target, {hard} characters and {bubbles} \
+         bubble(s) are the ceiling; anything past the target goes back to be cut before it is sent.",
         target = config.soft_max_chars,
+        words = word_target(config.soft_max_chars),
         hard = config.reply_max_chars,
         bubbles = config.max_bubbles,
     )
@@ -111,9 +128,10 @@ Line 1 — the tapback to put on their message. The six that exist, and what eac
   question  ❓ a question, noted as one
 
 Line 2 — only if answering properly needs real work: files to read, commands to run, the web, or
-anything that will take more than a few seconds. One short sentence, under 100 characters, in plain
-everyday language, saying what you are about to do. State the action, never a result, never a time
-you cannot guarantee, and no promises beyond the work itself.
+anything that will take more than a few seconds. Under 100 characters, plain everyday language,
+starting with the verb: "Rebuilding the site", never "I'll take a look at rebuilding the site".
+State the action, never a result, never a time you cannot guarantee, and no promises beyond the
+work itself.
 
 If a tapback and a quick answer settle it, send line 1 and nothing else.
 

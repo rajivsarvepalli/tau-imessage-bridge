@@ -145,7 +145,7 @@ Sections, with defaults:
 | `agent.rules_file` | `rules/operator.example.md` | appended as the system prompt and seeded as `AGENTS.md` |
 | `agent.without_extensions`, `agent.extra_args` | `[]` | anything else to refuse or to pass on |
 | `reply.max_chars` | `1200` | cut at the last sentence boundary past 55% |
-| `reply.soft_max_chars` | `220` | the target the turn is told, and the trigger for the rewrite pass |
+| `reply.soft_max_chars` | `220` | the target the turn is told — in characters and, at six a word, in words — and the trigger for the rewrite pass |
 | `reply.compress`, `reply.compress_timeout_seconds` | `true`, `20` | an answer past the target gets one sessionless call to cut it; a cut that is longer, over budget, missing a link, or missing entirely is discarded and the long answer goes |
 | `reply.strip_markdown` | `true` | no fences, headers, tables or `**` in a text message |
 | `reply.links` | `url_only` | `url_only`, `text_and_url`, `text_only`, `keep` — what `[invoice](https://…)` becomes |
@@ -164,6 +164,35 @@ installing and macOS treats the bridge as a new program: every grant has to be g
 
 If the harness needs credentials that launchd will not have, put them in `.env` beside `config.json`
 (it is gitignored, and `login`-style setups usually make it unnecessary).
+
+## How short a reply is
+
+Four things make a text short, and only the last two are enforced after the model has answered.
+
+1. **The system prompt names the sentences to delete.** `rules/operator.example.md` lists the five
+   things that make an answer long — the opener ("Sure!"), the process ("I checked the logs"), the
+   first sentence that restates the question, the hedge, and the closing offer ("let me know if") —
+   with two before/after examples. "Be brief" is not something a model can act on; "drop the audit
+   trail" is.
+2. **The turn is told the number, twice.** The closing instruction states the target in characters
+   *and* in words (six characters a word), because a model composes in words, and states what is
+   never cut to fit it: a number, a name, a date, a link.
+3. **The rewrite pass.** An answer past the target gets one sessionless call whose only job is to cut
+   it. A cut that comes back longer, over budget, missing a link, or missing at all is thrown away and
+   the long answer goes — a message that arrives late and long is better than one that arrives
+   rewritten into something the sender would not recognise.
+4. **The hard ceiling.** `reply.max_chars` truncates at the last sentence boundary and
+   `reply.max_bubbles` folds extra bubbles into the last one, so how many notifications land on their
+   phone is bounded whatever the model decided.
+
+What happened is in the log rather than in anybody's opinion: a rewrite records `compressed` with the
+before and after character counts, and an answer that still went out past the target records
+`verbose_reply`. Tune from those, not from a hunch:
+
+```sh
+bridge logs --grep verbose_reply   # what is running long
+bridge logs --grep compressed      # what the rewrite pass saved
+```
 
 ## A turn can take as long as it needs
 
