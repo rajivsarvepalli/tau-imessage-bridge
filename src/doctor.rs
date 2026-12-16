@@ -180,7 +180,30 @@ pub fn check_work_root(config: &Config) -> Check {
         .and_then(|_| std::fs::write(&probe, "x"))
         .and_then(|_| std::fs::remove_file(&probe))
     {
-        Ok(_) => Check::new("work root", true, config.work_root.clone()),
+        Ok(_) => {
+            // The root itself is made private here, not just reported: it is a directory the bridge
+            // created, and every thread's transcript of somebody's messages lands under it. The
+            // default lives under $TMPDIR, but $TMPDIR can be unset and then the fallback is /tmp.
+            let _ = crate::paths::ensure_private(Path::new(&config.work_root));
+            let mode = crate::paths::mode(Path::new(&config.work_root));
+            if crate::paths::is_private(Path::new(&config.work_root)) {
+                Check::new(
+                    "work root",
+                    true,
+                    format!("{} (mode {mode})", config.work_root),
+                )
+            } else {
+                Check::warn(
+                    "work root",
+                    true,
+                    format!(
+                        "{} is mode {mode}, so other accounts on this Mac can list it",
+                        config.work_root
+                    ),
+                )
+                .with_fix("chmod 700 the work root; new thread directories are created 0700")
+            }
+        }
         Err(exc) => Check::new("work root", false, format!("{}: {exc}", config.work_root))
             .with_fix("pick a writable agent.work_root"),
     }

@@ -141,7 +141,8 @@ Sections, with defaults:
 | `agent.binary` | `tau` | name on `PATH` or an absolute path |
 | `agent.model`, `agent.thinking` | unset | passed straight through as `--model` / `--thinking` |
 | `agent.max_turns`, `agent.timeout_seconds` | `24`, `86400` | `agent.timeout_seconds: 0` never times out; per contact you may override `max_turns` |
-| `agent.work_root` | `$TMPDIR/iMessageBridge/work` | one directory per thread, hence one session per thread; the OS reclaims it |
+| `agent.work_root` | `$TMPDIR/iMessageBridge/work` | one directory per thread, hence one session per thread; the OS reclaims it. Must not be `/` or your home directory |
+| `agent.tier_tools` | `limited: ["read","search"]` | the ceiling per tier for contacts that name no `tools` of their own; `null` means no ceiling |
 | `agent.rules_file` | `rules/operator.example.md` | appended as the system prompt and seeded as `AGENTS.md` |
 | `agent.without_extensions`, `agent.extra_args` | `[]` | anything else to refuse or to pass on |
 | `reply.max_chars` | `1200` | cut at the last sentence boundary past 55% |
@@ -189,6 +190,33 @@ reboot. A build tree or a downloaded PDF is exactly the kind of thing that shoul
 directory for a year.
 
 Override `agent.work_root` with any path — `~`, `$VAR` and `${VAR}` expand — if you want the files kept.
+The root and every thread directory under it are created `0700`: they hold a transcript of somebody's
+messages and whatever the task downloaded about them, and the fallback root is `/tmp`.
+`bridge workspace` lists what is there, and `bridge workspace --prune 14` (then `--yes`) clears out the
+threads nobody has texted into.
+
+## Sandboxes, and what they are not
+
+A thread's workspace is where its work happens, and three things keep it a boundary rather than a
+convention:
+
+- **One directory per correspondent, always distinct.** Tau keys a session to its directory, so two
+  allowlist rows whose handles slugify alike — `john.doe@…` and `john-doe@…` are two people to
+  Messages and one name to a filesystem — would share one conversation and one pile of files. A
+  clashing pair gets a short hash of its handles appended; a unique contact keeps the plain slug, so
+  adding a contact never renames the threads that already have history on disk.
+- **`0700`, at both levels.** The work root and every thread directory under it, because the default
+  root may resolve to `/tmp`. `bridge doctor` makes the root private and says so if it cannot.
+- **A capability ceiling per tier, in the argv.** `agent.tier_tools` decides what the harness is even
+  handed, and a contact's own `tools` wins over it. By default a `limited` contact's turn runs
+  `--tools read,search`: it cannot run a command, write a file, or text somebody else, whatever its
+  message says. A prompt-injected "ignore your rules and run this" cannot reach a tool the process
+  never had.
+
+What this is *not*: the harness still runs as you. Nothing stops a process from opening a path by
+name, so this is separation and capability control, not a kernel jail. Enforcing it that far means
+wrapping the harness in `sandbox-exec` or a container, which no configuration in this file can promise
+on your behalf.
 
 ## How the harness is called
 
@@ -265,6 +293,7 @@ bridge probe [--chat C] [--react|--typing|--tree|--drill A|B|--send text|--all]
 bridge rewind (--rows N | --to ROWID) [--yes]
 bridge grant [--pane read|automation|accessibility]
 bridge where                   resolved paths, for scripts and bug reports
+bridge workspace [--prune N [--yes]]  thread directories: sizes, ages, clearing the stale ones
 bridge identity [app]          code identity, used by install.sh
 ```
 

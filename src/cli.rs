@@ -14,6 +14,7 @@
 //! bridge rewind           make the daemon re-read what it passed by
 //! bridge grant            raise the dialogs a background job cannot show
 //! bridge where            paths this install uses, for scripts and bug reports
+//! bridge workspace        per-thread working directories: sizes, and clearing out old ones
 //! ```
 
 use std::collections::BTreeMap;
@@ -28,7 +29,7 @@ use crate::config::{Config, TAPBACKS};
 use crate::daemon::{Bridge, Options};
 use crate::db::{self, ChatStore, Msg};
 use crate::logging::clip;
-use crate::{doctor, grant, logging, probe, send, state};
+use crate::{doctor, grant, logging, probe, send, state, workspace};
 
 /// Process exit codes. Each one is a different thing to fix, which is why they are not all 1.
 pub const EXIT_CONFIG: i32 = 2;
@@ -165,6 +166,17 @@ pub enum Command {
     },
     /// Paths the bridge uses, for scripts and bug reports.
     Where,
+    /// The per-thread working directories: what is in them and how big they are.
+    Workspace {
+        /// Report (and with --yes, delete) threads idle for more than this many days.
+        #[arg(long = "prune")]
+        prune: Option<f64>,
+        /// Actually remove them. Without this, --prune only lists what would go.
+        #[arg(long = "yes")]
+        yes: bool,
+        #[arg(long = "json")]
+        json: bool,
+    },
     /// Print the app bundle's code identity, the way install.sh wants it.
     Identity {
         /// Path to the .app. Defaults to the one in config.json.
@@ -307,6 +319,7 @@ fn dispatch(config: Config, command: Command, harness: &dyn Harness) -> Result<i
         Command::Rewind { rows, to, yes } => cmd_rewind(config, rows, to, yes),
         Command::Grant { pane } => cmd_grant(config, pane),
         Command::Where => cmd_where(config),
+        Command::Workspace { prune, yes, json } => cmd_workspace(config, prune, yes, json),
         Command::Identity { app } => cmd_identity(config, app),
     }
 }
@@ -828,6 +841,124 @@ fn cmd_where(config: Config) -> Result<i32, Error> {
         let label = format!("{key}:");
         println!("{label:<19} {value}");
     }
+    Ok(0)
+}
+
+/// List the per-thread working directories, and optionally clear out the old ones.
+///
+/// Every thread the bridge has ever answered owns a directory: the Tau session, the files the task
+/// wrote, the downloads. `$TMPDIR` reclaims them eventually and a hand-aimed `agent.work_root`
+/// never does, so this is the one place that says how many there are and how big they got.
+fn cmd_workspace(config: Config, prune: Option<f64>, yes: bool, json: bool) -> Result<i32, Error> {
+    let prune = match prune {
+        None => None,
+        Some(days) if days < 0.0 => {
+            eprintln!("--prune takes a number of days, e.g. --prune 14");
+            return Ok(EXIT_CONFIG);
+        }
+        Some(days) => Some(days),
+    };
+    let rows = workspace::entries(&config);
+    let at = crate::paths::now();
+
+    if let Some(days) = prune {
+        // Two switches, because these are files a model wrote on somebody's behalf: `--prune 14`
+        // says what would go, `--prune 14 --yes` goes and does it.
+        let report = workspace::prune(&config, days, !yes);
+        if json {
+            println!(
+                "{}",
+                json!({
+                    "days": days,
+                    "applied": yes,
+                    "removed": report.removed,
+                    "kept": report.kept,
+                    "freed_bytes": report.freed,
+                    "failed": report.failed.iter().map(|(name, reason)| json!({"dir": name, "reason": reason})).collect::<Vec<_>>(),
+                })
+            );
+            return Ok(0);
+        }
+        let verb = if yes { "removed" } else { "would remove" };
+        if report.removed.is_empty() {
+            println!("nothing idle for more than {days:.0} day(s)");
+        } else {
+            for name in &report.removed {
+                println!("{verb}: {name}");
+            }
+            println!(
+                "\n{} director{} {}, {} freed",
+                report.removed.len(),
+                if report.removed.len() == 1 {
+                    "y"
+                } else {
+                    "ies"
+                },
+                if yes { "removed" } else { "listed" },
+                workspace::bytes_human(report.freed),
+            );
+            if !yes {
+                println!("re-run with --yes to delete them");
+            }
+        }
+        for (name, reason) in &report.failed {
+            println!("could not remove {name}: {reason}");
+        }
+        return Ok(0);
+    }
+
+    if json {
+        let list: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "dir": row.name,
+                    "path": row.path.to_string_lossy(),
+                    "contact": row.contact,
+                    "bytes": row.bytes,
+                    "files": row.files,
+                    "idle_days": row.idle_days(at),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({"root": config.work_root, "total_bytes": workspace::total_bytes(&config), "threads": list})
+        );
+        return Ok(0);
+    }
+
+    println!("work root: {}", config.work_root);
+    if rows.is_empty() {
+        println!("(no thread directories yet — nothing has been answered in this work root)");
+        return Ok(0);
+    }
+    println!(
+        "{:<28} {:<16} {:>9} {:>6}  idle",
+        "thread dir", "contact", "size", "files"
+    );
+    for row in &rows {
+        println!(
+            "{:<28} {:<16} {:>9} {:>6}  {:.1}d",
+            clip(&row.name, 28),
+            clip(
+                if row.contact.is_empty() {
+                    "-"
+                } else {
+                    &row.contact
+                },
+                16
+            ),
+            row.human_size(),
+            row.files,
+            row.idle_days(at),
+        );
+    }
+    println!(
+        "\n{} thread(s), {} on disk. Clear out the stale ones with `bridge workspace --prune 14`.",
+        rows.len(),
+        workspace::bytes_human(workspace::total_bytes(&config)),
+    );
     Ok(0)
 }
 

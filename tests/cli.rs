@@ -348,3 +348,63 @@ fn ask_answers_as_the_operator_when_nobody_is_named() {
     assert!(out.stderr.contains("<inbound from=\"Me"), "{}", out.stderr);
     assert!(out.stderr.contains("tier: operator"), "{}", out.stderr);
 }
+
+// -- workspace ------------------------------------------------------------
+
+#[test]
+fn workspace_lists_the_thread_directories_and_their_sizes() {
+    let f = fixture(json!({}));
+    let dir = f.dir.join("work").join("15551234567");
+    std::fs::create_dir_all(&dir).expect("the thread directory");
+    std::fs::write(dir.join("report.md"), "x".repeat(1400)).expect("a file in it");
+
+    let out = bridge(&f.path, &["workspace"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("work root:"), "{}", out.stdout);
+    assert!(out.stdout.contains("15551234567"), "{}", out.stdout);
+    assert!(out.stdout.contains("Friend"), "{}", out.stdout);
+    assert!(out.stdout.contains("1.4 KB"), "{}", out.stdout);
+    assert!(out.stdout.contains("1 thread(s)"), "{}", out.stdout);
+
+    let out = bridge(&f.path, &["workspace", "--json"]);
+    let payload: Value = serde_json::from_str(&out.stdout).expect("workspace --json is JSON");
+    assert_eq!(payload["threads"][0]["dir"], json!("15551234567"));
+    assert_eq!(payload["threads"][0]["contact"], json!("Friend"));
+    assert_eq!(payload["threads"][0]["bytes"], json!(1400));
+}
+
+#[test]
+fn an_empty_work_root_is_said_not_implied() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["workspace"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stdout.contains("no thread directories yet"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn pruning_needs_the_days_and_then_a_yes() {
+    let f = fixture(json!({}));
+    let dir = f.dir.join("work").join("15551234567");
+    std::fs::create_dir_all(&dir).expect("the thread directory");
+    std::fs::write(dir.join("report.md"), "x").expect("a file in it");
+
+    // Nothing is old, so nothing would go — and the directory must still be there afterwards.
+    let out = bridge(&f.path, &["workspace", "--prune", "30"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(
+        out.stdout.contains("nothing idle for more than 30 day"),
+        "{}",
+        out.stdout
+    );
+    assert!(dir.is_dir());
+
+    // A negative cutoff is refused rather than read as "delete everything": clap rejects the
+    // argument, and the check in the command catches what an embedded caller passes in.
+    let out = bridge(&f.path, &["workspace", "--prune", "-2"]);
+    assert_ne!(out.code, 0, "{}", out.stdout + &out.stderr);
+    assert!(dir.is_dir(), "a rejected prune deleted a workspace");
+}
