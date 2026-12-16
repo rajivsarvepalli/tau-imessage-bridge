@@ -155,13 +155,25 @@ Sections, with defaults:
 | `reply.typing_indicator`, `reply.typing_interval_seconds` | `false`, `2.5` | Messages' own three-dot bubble; pulses the composer, so it takes focus for a moment |
 | `media.outbound` | `true` | let an answer bring a file with it. The path must be inside that thread's workspace |
 | `media.max_per_turn` | `2` | how many files one answer may attach (1–5) |
-| `limits.max_replies_per_hour` | `40` | per thread || `limits.takeover_pause_minutes` | `20` | how long a hand-written reply silences the thread |
+| `limits.max_replies_per_hour` | `40` | per thread |
+| `limits.min_seconds_between_turns` | `3` | the gap a thread waits between turns |
+| `limits.takeover_pause_minutes` | `20` | how long a hand-written reply silences the thread |
 | `limits.pause_operator_thread` | `false` | your own outbound text usually means another device, not a handoff |
 | `logging.dir` | `$TMPDIR/iMessageBridge/logs` | JSONL, rolled and pruned by the daemon itself; scratch by default because a log is not a record |
 | `logging.state_dir` | `~/Library/Application Support/iMessageBridge/state` | one JSON file: watermarks, pauses, retry queue. Never reclaimed — losing it re-sends old answers |
 | `logging.level` | `info` | `error`, `warn`, `info`, `debug`; filtered where the line is written |
 | `logging.max_mb` | `2` | roll `bridge.jsonl` aside once it passes this. `0` never rolls |
 | `logging.keep_days`, `logging.keep_files` | `7`, `2` | delete rolled copies older than 7 days, and never keep more than 2 — so the log is a few MB, not gigabytes |
+| `task.concurrency` | `2` | how many threads may be answering at once; `1` is the old serial loop |
+| `task.update_minutes`, `task.max_updates` | `120`, `6` | how often a long turn says "still working", and how many times |
+| `task.max_scheduled` | `25` | how many scheduled sends may be pending |
+| `task.stop_words` | `stop`, `cancel`, … | the whole-message phrases that call a running task off (operator only) |
+| `groups` | `[]` | group threads it may speak in, each with `chat_guids` and the words it answers to |
+| `approvals.enabled` | `false` | let a turn ask the operator for a tool its tier does not have |
+| `approvals.grant` | `[]` | the only tool names an approval may ever add. Must be non-empty when enabled |
+| `approvals.expire_seconds` | `1800` | how long the operator has to answer |
+| `approvals.max_open`, `max_per_contact` | `5`, `2` | caps on the queue, so asks cannot pile up |
+| `approvals.denied_text`, `expired_text`, `asking_text` | see `config.example.json` | what the requester is told, in the bridge's own words rather than a model's |
 | `helpers.applescript_dir`, `helpers.reaction_binary`, `helpers.osascript`, `helpers.app_bundle` | beside the install | what to run for sends and reactions |
 | `heartbeat_minutes` | `15` | a quiet log and a stuck daemon must not look the same |
 
@@ -609,7 +621,7 @@ let bridge = Bridge::with_wiring(
 
 `send::Delivery` covers outbound text, tapbacks, the typing pulse and the Automation check, so a
 test — or a different transport — can record instead of sending. `agent::Harness` covers the model
-call. The suite is built entirely on those two: 669 tests, no Messages, no model, no network, and an
+call. The suite is built entirely on those two: 672 tests, no Messages, no model, no network, and an
 `IBRIDGE_TEST_GUARD` that makes any accidental spawn fail in milliseconds instead of an hour later.
 
 ## Updating
@@ -661,7 +673,7 @@ src/            config, db, state, agent, approval, react, send, media, schedule
 native/         ibreact.swift (tapbacks via Accessibility), ibridge_main.swift (bundle launcher)
 applescript/    send.applescript, attach.applescript, open.applescript
 rules/          operator.example.md — the system prompt, written by you
-tests/          669 tests: fakes for chat.db, the harness and Messages
+tests/          672 tests: fakes for chat.db, the harness and Messages
 scripts/        install.sh, uninstall.sh, build-react.sh, test.sh
 ```
 
