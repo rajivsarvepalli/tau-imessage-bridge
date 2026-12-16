@@ -2112,3 +2112,67 @@ fn a_real_child_is_killed_when_the_operator_calls_it_off() {
         marker
     );
 }
+
+// -- the rewrite pass ----------------------------------------------------
+
+const DRIFT: &str = "The deploy landed at 4:12 and all 41 tests passed, though the image push took \
+longer than the build did, so the tag is on the registry now rather than an hour ago, which is what \
+you asked about.";
+const TIGHT: &str = "Deploy at 4:12, 41 green, tag is on the registry.";
+
+#[test]
+fn an_answer_already_under_target_is_never_asked() {
+    // 194 characters is long for a text and inside the default target: no second call, no log line.
+    let mut h = Harness::new(json!({"reply": {"soft_max_chars": 220}}));
+    h.agent.set_reply(DRIFT);
+    h.agent.set_compress_reply(TIGHT);
+    h.rebuild(options(false, true, ""));
+    h.inbound("did it land");
+    h.poll_now();
+    assert_eq!(h.sent()[0].1, DRIFT, "nothing was rewritten");
+    assert_eq!(h.last_event("compressed"), serde_json::Value::Null);
+}
+
+#[test]
+fn a_tired_answer_is_asked_to_be_shorter() {
+    let mut h = Harness::new(json!({"reply": {"soft_max_chars": 60}}));
+    h.agent.set_reply(DRIFT);
+    h.agent.set_compress_reply(TIGHT);
+    h.rebuild(options(false, true, ""));
+    h.inbound("did it land");
+    h.poll_now();
+    assert_eq!(h.sent()[0].1, TIGHT);
+    assert_eq!(h.last_event("compressed")["after"], json!(49));
+    assert!(
+        !h.kinds().contains(&"verbose_reply".to_string()),
+        "it stopped being verbose before it stopped being sent"
+    );
+}
+
+#[test]
+fn a_failed_cut_sends_the_long_answer_whole() {
+    // No compress_reply: the second call answers nothing. The long text is worse than nothing.
+    let mut h = Harness::new(json!({"reply": {"soft_max_chars": 60}}));
+    h.agent.set_reply(DRIFT);
+    h.rebuild(options(false, true, ""));
+    h.inbound("did it land");
+    h.poll_now();
+    assert_eq!(h.sent()[0].1, DRIFT);
+    assert!(h.kinds().contains(&"verbose_reply".to_string()));
+}
+
+#[test]
+fn switching_compress_off_asks_the_harness_nothing() {
+    let mut h = Harness::new(json!({"reply": {"soft_max_chars": 60, "compress": false}}));
+    h.agent.set_reply(DRIFT);
+    h.rebuild(options(false, true, ""));
+    h.inbound("did it land");
+    h.poll_now();
+    assert_eq!(h.sent()[0].1, DRIFT);
+    assert!(
+        h.agent.argvs().iter().all(|argv| !argv
+            .last()
+            .is_some_and(|prompt| prompt.starts_with("Cut this iMessage answer"))),
+        "off means off, not off-but-asked"
+    );
+}

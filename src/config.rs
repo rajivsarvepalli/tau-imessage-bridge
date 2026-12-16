@@ -95,6 +95,95 @@ pub struct Contact {
     pub chat_guids: Vec<String>,
 }
 
+/// What each tier may do when the contact itself names no tool list.
+///
+/// `None` means "no ceiling": the harness runs with whatever tools it has. The entry that matters
+/// is `limited` — the README has always said a limited contact "gets answers and nothing that
+/// touches the machine", and until this existed that was a sentence rather than something the argv
+/// said. It is a ceiling and not a jail: it removes capabilities from the harness process, so a
+/// prompt-injected text cannot use a tool the tier never had.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TierTools {
+    pub operator: Option<Vec<String>>,
+    pub trusted: Option<Vec<String>>,
+    pub limited: Option<Vec<String>>,
+}
+
+/// The tool names a `limited` contact gets by default: able to look, not to run or write.
+pub const LIMITED_DEFAULT_TOOLS: [&str; 2] = ["read", "search"];
+
+impl Default for TierTools {
+    fn default() -> TierTools {
+        TierTools {
+            operator: None,
+            trusted: None,
+            limited: Some(
+                LIMITED_DEFAULT_TOOLS
+                    .iter()
+                    .map(|name| name.to_string())
+                    .collect(),
+            ),
+        }
+    }
+}
+
+impl TierTools {
+    /// The ceiling for one tier. An unknown tier is treated as `limited`, which is the wrong way
+    /// round to fail — the tier name is validated at load, so this can only be reached by a
+    /// hand-built [`Contact`].
+    pub fn for_tier(&self, tier: &str) -> Option<&[String]> {
+        match tier {
+            "operator" => self.operator.as_deref(),
+            "trusted" => self.trusted.as_deref(),
+            _ => self.limited.as_deref(),
+        }
+    }
+}
+
+/// `agent.tier_tools`, or the defaults. A typo in a tier name is an error rather than a silent
+/// "no ceiling for that one", because the failure it prevents is the loud kind.
+fn parse_tier_tools(agent: &Value) -> Result<TierTools> {
+    let mut tools = TierTools::default();
+    let Some(object) = agent.get("tier_tools").and_then(Value::as_object) else {
+        return Ok(tools);
+    };
+    for (tier, value) in object {
+        if !TIERS.contains(&tier.as_str()) {
+            return Err(Error::Config(format!(
+                "agent.tier_tools has no tier '{tier}'; the tiers are {}",
+                TIERS.join(", ")
+            )));
+        }
+        let ceiling = match value {
+            Value::Null => None,
+            Value::Array(rows) => {
+                let names: Vec<String> = rows
+                    .iter()
+                    .filter_map(|row| row.as_str().map(str::to_string))
+                    .collect();
+                if names.is_empty() || names.len() != rows.len() {
+                    return Err(Error::Config(format!(
+                        "agent.tier_tools.{tier} must be null (no ceiling) or a non-empty list \
+                         of tool names"
+                    )));
+                }
+                Some(names)
+            }
+            _ => {
+                return Err(Error::Config(format!(
+                    "agent.tier_tools.{tier} must be null (no ceiling) or a list of tool names"
+                )));
+            }
+        };
+        match tier.as_str() {
+            "operator" => tools.operator = ceiling,
+            "trusted" => tools.trusted = ceiling,
+            _ => tools.limited = ceiling,
+        }
+    }
+    Ok(tools)
+}
+
 fn default_tier() -> String {
     "trusted".to_string()
 }
@@ -132,6 +221,47 @@ impl Contact {
             .unwrap_or_else(|| self.name.clone());
         slugify(&seed)
     }
+
+    /// Whether two allowlist entries describe the same correspondent.
+    ///
+    /// Handles are compared in canonical form and in any order, and the display name is ignored —
+    /// the operator renames people, and renaming one must not fork their workspace or their
+    /// session. Two entries with no handles at all are the same person by name, which is the
+    /// friendliest reading of a duplicated row.
+    pub fn same_identity(&self, other: &Contact) -> bool {
+        if self.handles.is_empty() || other.handles.is_empty() {
+            return self.name.trim().eq_ignore_ascii_case(other.name.trim());
+        }
+        let mut mine: Vec<(String, String)> = self.keys();
+        let mut theirs: Vec<(String, String)> = other.keys();
+        mine.sort();
+        theirs.sort();
+        mine == theirs
+    }
+}
+
+/// Eight hex characters standing for one contact's identity: every handle they have, plus their
+/// name. Short on purpose — it exists to break a tie in a directory name, not to hide anything.
+fn identity_hash(contact: &Contact) -> String {
+    use sha1::{Digest, Sha1};
+    let mut keys: Vec<String> = contact
+        .handles
+        .iter()
+        .map(|handle| {
+            let (kind, value) = handle_key(handle);
+            format!("{kind}:{value}")
+        })
+        .collect();
+    keys.sort();
+    keys.push(format!("name:{}", contact.name.to_lowercase()));
+    let mut hasher = Sha1::new();
+    hasher.update(keys.join(",").as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Canonical form of a handle, so `+1 (202) 555-0142` matches `+12025550142`.
@@ -265,6 +395,8 @@ pub struct Config {
     pub agent_max_turns: i64,
     pub agent_timeout: i64,
     pub work_root: String,
+    /// Per-tier ceiling on harness tools, used for any contact that names none of its own.
+    pub tier_tools: TierTools,
     pub without_extensions: Vec<String>,
     pub extra_args: Vec<String>,
     pub rules_file: String,
@@ -278,10 +410,16 @@ pub struct Config {
     /// How many bubbles one answer may become. Anything past the last one is joined into it rather
     /// than dropped: fewer texts, no lost information.
     pub max_bubbles: usize,
-    /// Above this many characters the reply is logged as `verbose_reply`. It still goes out — the
-    /// point is that drift in the model's brevity is visible in the log, not that the bridge should
-    /// silently rewrite somebody's answer.
+    /// Above this many characters the reply is logged as `verbose_reply`, and — unless
+    /// [`Config::compress_reply`] is on — it is one cheap call away from being cut.
     pub soft_max_chars: usize,
+    /// An answer past `soft_max_chars` gets one more harness call whose only job is to shorten it.
+    /// The rewrite is dropped, and the long answer sent, if it is not shorter, is over budget, or
+    /// loses a link that was in the original.
+    pub compress_reply: bool,
+    /// Wall-clock budget for that rewrite. A slow pass costs the thread its rhythm, so the long
+    /// answer goes out rather than waiting on a shorter one.
+    pub compress_timeout: f64,
     pub failure_text: String,
     pub typing_placeholder: String,
     pub typing_indicator: bool,
@@ -588,6 +726,7 @@ impl Config {
             work_root: expand(
                 &agent.str_or("work_root", &paths::default_work_root().to_string_lossy()),
             ),
+            tier_tools: parse_tier_tools(&agent)?,
             without_extensions: agent
                 .list("without_extensions")
                 .into_iter()
@@ -607,6 +746,8 @@ impl Config {
             split_token: reply.str_or("split_token", ""),
             max_bubbles: reply.i64_or("max_bubbles", 2).clamp(1, 10) as usize,
             soft_max_chars: reply.i64_or("soft_max_chars", 220).max(0) as usize,
+            compress_reply: reply.bool_or("compress", true),
+            compress_timeout: reply.f64_or("compress_timeout_seconds", 20.0),
             failure_text: reply.str_or(
                 "failure_text",
                 "Something broke on my end. Try again in a minute.",
@@ -716,6 +857,10 @@ impl Config {
             )?;
         }
         require(
+            self.compress_timeout >= 2.0,
+            "reply.compress_timeout_seconds must be at least 2 seconds",
+        )?;
+        require(
             self.ack_pick_timeout >= 2.0,
             "ack.pick_timeout_seconds must be at least 2",
         )?;
@@ -740,10 +885,65 @@ impl Config {
                     .any(|c| c.is_whitespace() || c == '/'),
             "identifier must look like a reverse-DNS id, e.g. com.example.imessage-bridge",
         )?;
+        // Every file the harness writes is meant to land under one root, one directory deep per
+        // contact. Pointing that root at `/` or at the home directory would put a stranger's
+        // "please tidy my downloads folder" in the middle of everything, and the per-thread
+        // isolation is worth nothing if the threads share a parent with the rest of the machine.
+        let root = Path::new(&self.work_root);
+        require(
+            root.is_absolute() && root.parent().is_some(),
+            "agent.work_root must be an absolute directory",
+        )?;
+        require(
+            root != Path::new("/") && root != paths::home().as_path(),
+            "agent.work_root must be a directory of the bridge's own, not / or your home \
+             directory; e.g. $TMPDIR/iMessageBridge/work",
+        )?;
         Ok(())
     }
 
     // -- allowlist ---------------------------------------------------------
+
+    /// The tool list to hand the harness for one contact: what the contact names, or the ceiling
+    /// configured for their tier. `None` means no `--tools` flag is passed and the harness decides.
+    pub fn tools_for(&self, contact: &Contact) -> Option<Vec<String>> {
+        match &contact.tools {
+            Some(tools) => Some(tools.clone()),
+            None => self
+                .tier_tools
+                .for_tier(&contact.tier)
+                .map(|names| names.to_vec()),
+        }
+    }
+
+    /// The directory name a contact's work lives in, and therefore which Tau session it is.
+    ///
+    /// Normally [`Contact::slug`]. Two handles that slugify alike — `+15551234567` and
+    /// `15551234567`, or `pal@example.com` and `pal.example.com` — would land two correspondents in
+    /// one directory, which because Tau keys a session to its directory means two people talking
+    /// into one conversation and one person's downloaded files sitting in the other's workspace.
+    /// When that happens both get a short hash of their own identity appended; when the slug is
+    /// unique nothing is renamed, so adding a contact cannot reshuffle the threads that already
+    /// have history on disk.
+    pub fn workspace_key(&self, contact: &Contact) -> String {
+        let slug = contact.slug();
+        let clashes = self
+            .contacts
+            .iter()
+            .any(|other| other.slug() == slug && !other.same_identity(contact));
+        if clashes {
+            format!("{slug}-{}", identity_hash(contact))
+        } else {
+            slug
+        }
+    }
+
+    /// The contacts whose work lives in `dir`, for `bridge workspace`.
+    pub fn contact_for_workspace(&self, dir: &str) -> Option<&Contact> {
+        self.contacts
+            .iter()
+            .find(|contact| self.workspace_key(contact) == dir)
+    }
 
     pub fn contact_for(&self, handle: &str, chat_guid: &str) -> Option<&Contact> {
         self.contacts.iter().find(|contact| {

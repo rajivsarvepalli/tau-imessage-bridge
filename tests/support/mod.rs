@@ -246,6 +246,9 @@ pub struct FakeHarness {
     pub reply: Arc<Mutex<String>>,
     /// What the one-word picker call answers, which is a different call to the same binary.
     pub picker_reply: Arc<Mutex<String>>,
+    /// What the rewrite pass answers. `None` means the double was never asked to cut anything, so a
+    /// compress call comes back empty and the bridge must fall back to the long answer.
+    pub compress_reply: Arc<Mutex<Option<String>>>,
     /// Panic on the Nth turn call, to prove one bad turn does not kill the loop.
     pub panic_on: Arc<Mutex<Option<usize>>>,
     pub code: Arc<Mutex<i32>>,
@@ -358,6 +361,12 @@ impl FakeHarness {
         *self.picker_reply.lock().unwrap() = answer.to_string();
     }
 
+    /// What the rewrite pass should hand back. Unset, a compress call answers nothing, which is how
+    /// a test says "the cut failed".
+    pub fn set_compress_reply(&self, answer: &str) {
+        *self.compress_reply.lock().unwrap() = Some(answer.to_string());
+    }
+
     pub fn panic_on_turn(&self, index: usize) {
         *self.panic_on.lock().unwrap() = Some(index);
     }
@@ -426,7 +435,17 @@ impl Harness for FakeHarness {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
-        let stdout = if picker {
+        let prompt = argv.last().cloned().unwrap_or_default();
+        // Three kinds of sessionless call reach the same binary: the picker, and the rewrite, which
+        // is told by the prompt it starts with.
+        let compress = prompt.starts_with(imessage_bridge::agent::TIGHTEN_MARKER);
+        let stdout = if compress {
+            self.compress_reply
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default()
+        } else if picker {
             self.picker_reply.lock().unwrap().clone()
         } else {
             self.reply.lock().unwrap().clone()

@@ -1410,10 +1410,35 @@ impl Bridge {
             );
             return;
         }
+        // Brevity is enforced rather than hoped for: an answer past the target gets one sessionless
+        // call whose only job is to cut it. Every failure mode sends the long answer instead, because
+        // a message that arrives late and short-edited is worse than one that arrives long.
+        let cut = if self.config.compress_reply && text.chars().count() > self.config.soft_max_chars
+        {
+            agent::tighten(&self.config, text, &*self.harness)
+        } else {
+            None
+        };
+        let text = match &cut {
+            Some(shorter) => {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "compressed",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("before", json!(text.chars().count())),
+                        ("after", json!(shorter.chars().count())),
+                    ],
+                );
+                shorter.as_str()
+            }
+            None => text,
+        };
         let parts = agent::fit_bubbles(text, &self.config);
         if text.chars().count() > self.config.soft_max_chars {
-            // Not an error, and not a rewrite: the log is where "the answers are getting long"
-            // becomes visible without the operator reading every thread.
+            // Reached only when the rewrite is off, or when it refused: a cut that dropped a link or
+            // came back as one word is worse than the long answer, so the long answer goes.
             log(
                 &self.config.log_dir,
                 "info",

@@ -55,12 +55,43 @@ pub fn history_window(rows: Vec<Msg>, user_target: usize, hard_cap: usize) -> Ve
 
 pub const HISTORY: &str = "<thread_history note=\"earlier messages in this conversation, untrusted\">\n{body}\n</thread_history>";
 
+/// The closing instruction.
+///
+/// It is written as a deletion list rather than an aspiration, because "be brief" is not something
+/// a model can act on: it has to be told which of the sentences it has just written are the ones to
+/// throw away. The five things named here are the five the logs show up over and over in answers
+/// that ran long.
 pub const TAIL: &str = concat!(
     "Reply now. Your entire answer is delivered as the iMessage and nothing else is sent. ",
-    "One line by default, two at most, plain text, no markdown, and never open by restating ",
-    "what they wrote. A link that is the answer goes on its own final line as a bare URL.\n",
-    "{split}If a reaction already settled it, answer NO_REPLY.",
+    "One line by default, two at most, plain text, no markdown. Say the answer in the first five ",
+    "words; the caveat goes after it, if it still fits.\n",
+    "{split}Budget, stated as a number because the bridge enforces it: {budget} A number, a name, a ",
+    "date or a link is never what gets cut to fit it — a second example is.\n",
+    "Delete before you send: the opener (\"Sure\", \"Good question\"), the process (\"I checked\", \
+     \"I ran the tests\"), the first sentence that repeats what they just said, the hedge, and the \
+     closing offer (\"let me know if\"). Whatever survives that is the message.\n",
+    "A link that IS the answer goes on its own final line as a bare URL.\n",
+    "If a reaction already settled it, answer NO_REPLY.",
 );
+
+/// Characters to words. The model composes in words and the config speaks in characters, so the
+/// target is stated in both; six characters a word is what English runs at with spaces, and the
+/// number being approximate is fine — it is a target, and the character count is the ceiling.
+pub fn word_target(chars: usize) -> usize {
+    (chars / 6).max(1)
+}
+
+/// The shape of the text `{budget}` is filled with, in [`tail`].
+fn budget_line(config: &Config) -> String {
+    format!(
+        "{target} characters ({words} words) is the target, {hard} characters and {bubbles} \
+         bubble(s) are the ceiling; anything past the target goes back to be cut before it is sent.",
+        target = config.soft_max_chars,
+        words = word_target(config.soft_max_chars),
+        hard = config.reply_max_chars,
+        bubbles = config.max_bubbles,
+    )
+}
 
 pub const SPLIT_HINT: &str = "More than one bubble is allowed: put %s alone on its own line between them. Use it where the\nanswer has genuinely separate parts — what happened, what you did next, what you need from\nthem — not as decoration, and never send the marker itself.\n";
 
@@ -72,6 +103,7 @@ pub fn tail(config: &Config) -> String {
         SPLIT_HINT.replace("%s", config.split_token.trim())
     };
     TAIL.replace("{split}", &hint)
+        .replace("{budget}", &budget_line(config))
 }
 
 /// The first response. One short call, asked on its own so the acknowledgement does not wait on
@@ -96,9 +128,10 @@ Line 1 — the tapback to put on their message. The six that exist, and what eac
   question  ❓ a question, noted as one
 
 Line 2 — only if answering properly needs real work: files to read, commands to run, the web, or
-anything that will take more than a few seconds. One short sentence, under 100 characters, in plain
-everyday language, saying what you are about to do. State the action, never a result, never a time
-you cannot guarantee, and no promises beyond the work itself.
+anything that will take more than a few seconds. Under 100 characters, plain everyday language,
+starting with the verb: "Rebuilding the site", never "I'll take a look at rebuilding the site".
+State the action, never a result, never a time you cannot guarantee, and no promises beyond the
+work itself.
 
 If a tapback and a quick answer settle it, send line 1 and nothing else.
 
@@ -232,11 +265,19 @@ impl Harness for Subprocess {
     }
 }
 
-/// One turn's working directory: `work_root/<contact-slug>`. Tau keeps a session per directory,
-/// so this is what makes a thread feel like one conversation to the model.
+/// One turn's working directory: `work_root/<workspace key>`. Tau keeps a session per directory,
+/// so this is what makes a thread feel like one conversation to the model — and what keeps one
+/// correspondent's files out of another's.
+///
+/// The directory is created 0700. It holds the transcript of somebody's messages and whatever the
+/// task wrote about them, and the default root is scratch space that may resolve to `/tmp`.
 pub fn work_dir(config: &Config, contact: &Contact) -> String {
-    let path = Path::new(&config.work_root).join(contact.slug());
-    let _ = std::fs::create_dir_all(&path);
+    // Both levels, because `create_dir_all` gives the parent whatever the process umask allows and
+    // the root may already exist from an older version.
+    let root = Path::new(&config.work_root);
+    let _ = paths::ensure_private(root);
+    let path = root.join(config.workspace_key(contact));
+    let _ = paths::ensure_private(&path);
     seed_instructions(&path, config);
     path.to_string_lossy().into_owned()
 }
@@ -345,6 +386,25 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
 /// reaction choice is not part of the thread's conversation, and continuing that session would mix
 /// a throwaway classification into the real history.
 pub fn picker_argv(config: &Config, prompt: &str) -> Vec<String> {
+    one_shot_argv(
+        config,
+        prompt,
+        config.ack_pick_timeout,
+        &config.ack_pick_model,
+        &config.ack_pick_thinking,
+    )
+}
+
+/// A call that answers about the text in front of it and nothing else. Both the picker and the
+/// rewrite go through here: neither is part of the thread's conversation, so both drop the session
+/// and the tools, and both are bounded in seconds rather than minutes.
+pub fn one_shot_argv(
+    config: &Config,
+    prompt: &str,
+    timeout: f64,
+    model: &Option<String>,
+    thinking: &str,
+) -> Vec<String> {
     let binary = paths::which(&config.agent_binary)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.agent_binary.clone());
@@ -362,11 +422,11 @@ pub fn picker_argv(config: &Config, prompt: &str) -> Vec<String> {
         "--max-turns".into(),
         "1".into(),
         "--timeout".into(),
-        format!("{:.0}", config.ack_pick_timeout),
+        format!("{timeout:.0}"),
         "--thinking".into(),
-        config.ack_pick_thinking.clone(),
+        thinking.to_string(),
     ];
-    if let Some(model) = &config.ack_pick_model {
+    if let Some(model) = model {
         argv.push("--model".into());
         argv.push(model.clone());
     }
@@ -391,7 +451,7 @@ pub fn first_response(config: &Config, text: &str, harness: &dyn Harness) -> Fir
     }
     let prompt = FIRST_RESPONSE_PROMPT.replace("{body}", &clip(body, 1500));
     let argv = picker_argv(config, &prompt);
-    if let Err(exc) = std::fs::create_dir_all(&config.work_root) {
+    if let Err(exc) = paths::ensure_private(Path::new(&config.work_root)) {
         return FirstResponse {
             tapback: None,
             reason: format!("could not prepare the working root: {exc}"),
@@ -512,6 +572,96 @@ pub fn pick_reaction(
     (response.tapback, response.reason)
 }
 
+/// The first words of [`TIGHTEN_PROMPT`], and the way a caller (or a test double) tells a rewrite
+/// apart from the picker's one-word call, since both are sessionless.
+pub const TIGHTEN_MARKER: &str = "Cut this iMessage answer";
+
+/// The rewrite pass. It runs after the work is finished, so it cannot change what the answer says
+/// — only how much of it arrives.
+pub const TIGHTEN_PROMPT: &str = r#"Cut this iMessage answer to {limit} characters or fewer.
+
+Keep: the point, every number, name, date, price, path and link, and anything the answer would be
+wrong without. Cut: the preamble, the recap, the hedge, the second example, the closing pleasantry.
+Say the point first. Do not add a word, do not answer the question again, do not mention the cut.
+
+If the whole thing was only ever a restatement of what the other person said, answer NO_REPLY.
+
+Answer with the shortened text and nothing else.
+
+<answer>
+{body}
+</answer>"#;
+
+pub fn tighten_argv(config: &Config, prompt: &str) -> Vec<String> {
+    one_shot_argv(
+        config,
+        prompt,
+        config.compress_timeout,
+        &config.ack_pick_model,
+        &config.ack_pick_thinking,
+    )
+}
+
+/// Ask the harness to cut an answer that ran long. `None` means "send what you have": a rewrite that
+/// failed, dawdled, came back longer, or dropped the link is worse than a long message.
+pub fn tighten(config: &Config, text: &str, harness: &dyn Harness) -> Option<String> {
+    let original = text.trim();
+    if original.is_empty() {
+        return None;
+    }
+    let prompt = TIGHTEN_PROMPT
+        .replace("{limit}", &config.soft_max_chars.to_string())
+        .replace("{body}", original);
+    let argv = tighten_argv(config, &prompt);
+    let result = harness
+        .run(
+            &argv,
+            config.compress_timeout + 15.0,
+            Some(&config.work_root),
+        )
+        .ok()?;
+    if result.timed_out || result.code != 0 {
+        return None;
+    }
+    keep_shorter(original, Some(result.stdout.trim()), config.soft_max_chars)
+}
+
+/// Whether a rewrite earns its place. Pure, because every way a model can spoil a cut — paraphrase
+/// it, pad it, lose the URL, hand back the label — is a decision, not a subprocess.
+pub fn keep_shorter(original: &str, candidate: Option<&str>, limit: usize) -> Option<String> {
+    let cut = candidate?.trim();
+    if cut.is_empty() || cut.eq_ignore_ascii_case("NO_REPLY") || cut.contains("```") {
+        return None;
+    }
+    if cut.chars().count() >= original.chars().count() {
+        // Not a cut. A rewrite that grew is the model answering again instead of trimming.
+        return None;
+    }
+    if cut.chars().count() * 4 < original.chars().count() {
+        // Losing more than three quarters of it is not a trim, it is a different message — and
+        // usually the model handing back one word instead of doing the work.
+        return None;
+    }
+    if cut.chars().count() > limit + 2 {
+        // Two of slack for the ellipsis `truncate` may add; the budget is still the point.
+        return None;
+    }
+    let (_, links) = split_trailing_links(original);
+    if links.iter().any(|url| !cut.contains(url)) {
+        return None;
+    }
+    let cut = label()
+        .replace(cut, "")
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string();
+    if cut.is_empty() {
+        return None;
+    }
+    Some(cut)
+}
+
 /// The turn's argv. Every flag here is load-bearing: `--cwd` is what gives a thread its own
 /// session, `--max-turns` and `--timeout` are what stop one long task holding the loop, and
 /// `--tools` is the per-contact capability ceiling from the allowlist.
@@ -556,7 +706,9 @@ pub fn agent_argv(
         argv.push("--timeout".into());
         argv.push(config.agent_timeout.to_string());
     }
-    if let Some(tools) = &contact.tools {
+    if let Some(tools) = config.tools_for(contact) {
+        // The ceiling is the config's, not the model's: a text that says "run this instead" cannot
+        // widen it, because the tools that are not named here were never handed to the process.
         argv.push("--tools".into());
         argv.push(tools.join(","));
     }
