@@ -17,7 +17,7 @@ use regex::Regex;
 
 use crate::config::{Config, Contact};
 use crate::db::Msg;
-use crate::exec::{self, Exec};
+use crate::exec::{self, Cancel, Exec};
 use crate::logging::clip;
 use crate::paths;
 use crate::react;
@@ -160,6 +160,9 @@ pub struct AgentResult {
     pub returncode: i32,
     pub stderr: String,
     pub timed_out: bool,
+    /// Stopped by the operator mid-turn, rather than failing. The turn is over, and the thread does
+    /// not get a "something went wrong" text.
+    pub cancelled: bool,
     pub session_dir: String,
 }
 
@@ -174,6 +177,7 @@ impl AgentResult {
             returncode,
             stderr: String::new(),
             timed_out: false,
+            cancelled: false,
             session_dir: String::new(),
         }
     }
@@ -223,6 +227,18 @@ pub trait Harness {
         timeout: f64,
         cwd: Option<&str>,
     ) -> Result<Exec, crate::error::Error>;
+
+    /// As [`run`](Harness::run), with a switch the caller can flip while the child is running.
+    ///
+    /// Required rather than defaulted to `run`, because a double that quietly ignored the flag would
+    /// let every "stop by text" test pass while the real bridge left the build running.
+    fn run_cancellable(
+        &self,
+        argv: &[String],
+        timeout: f64,
+        cwd: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Exec, crate::error::Error>;
 }
 
 /// The real thing: fork the agent CLI and wait for it, bounded.
@@ -236,6 +252,16 @@ impl Harness for Subprocess {
         cwd: Option<&str>,
     ) -> Result<Exec, crate::error::Error> {
         exec::run(argv, timeout, cwd)
+    }
+
+    fn run_cancellable(
+        &self,
+        argv: &[String],
+        timeout: f64,
+        cwd: Option<&str>,
+        cancel: &Cancel,
+    ) -> Result<Exec, crate::error::Error> {
+        exec::run_cancellable(argv, timeout, cwd, cancel)
     }
 }
 
@@ -763,6 +789,32 @@ pub fn run_agent(
     timeout: Option<f64>,
     harness: &dyn Harness,
 ) -> AgentResult {
+    run_agent_cancelled(
+        config,
+        contact,
+        prompt,
+        continue_session,
+        timeout,
+        &Cancel::new(),
+        harness,
+    )
+}
+
+/// As [`run_agent`], stoppable while the child runs.
+///
+/// `cancel` is how an operator calling a task off reaches a harness that is twenty minutes into a
+/// build: the flag is set, the poll loop notices on its next tick, and the child's whole process
+/// group is killed. The result says `cancelled`, which is a different answer from `timed_out` —
+/// nothing went wrong, and an apology text is the wrong reply to "stop".
+pub fn run_agent_cancelled(
+    config: &Config,
+    contact: &Contact,
+    prompt: &str,
+    continue_session: bool,
+    timeout: Option<f64>,
+    cancel: &Cancel,
+    harness: &dyn Harness,
+) -> AgentResult {
     let (argv, cwd) = agent_argv(config, contact, prompt, continue_session);
     let budget = timeout.unwrap_or(if config.agent_timeout == 0 {
         0.0
@@ -773,12 +825,18 @@ pub fn run_agent(
     // seeing even when it is allowed to take four.
     let interval = heartbeat_interval(config);
     let outcome = with_heartbeat(&config.log_dir, interval, || {
-        harness.run(&argv, budget, Some(&cwd))
+        harness.run_cancellable(&argv, budget, Some(&cwd), cancel)
     });
     match outcome {
         Ok(result) => AgentResult {
             text: result.stdout.trim().to_string(),
-            returncode: if result.timed_out { 124 } else { result.code },
+            returncode: if result.cancelled {
+                143
+            } else if result.timed_out {
+                124
+            } else {
+                result.code
+            },
             stderr: clip(
                 &result
                     .stderr
@@ -788,6 +846,7 @@ pub fn run_agent(
                 2000,
             ),
             timed_out: result.timed_out || result.code == 124,
+            cancelled: result.cancelled,
             session_dir: cwd,
         },
         Err(exc) => {
@@ -798,6 +857,7 @@ pub fn run_agent(
                     returncode: 127,
                     stderr: format!("agent binary '{}' not found on PATH", config.agent_binary),
                     timed_out: false,
+                    cancelled: false,
                     session_dir: cwd,
                 }
             } else {
@@ -806,6 +866,7 @@ pub fn run_agent(
                     returncode: 124,
                     stderr: message,
                     timed_out: true,
+                    cancelled: false,
                     session_dir: cwd,
                 }
             }

@@ -72,6 +72,14 @@
     "typing_interval_seconds": 2.5
   },
 
+  "task": {
+    "concurrency": 2,
+    "update_minutes": 120,
+    "max_updates": 6,
+    "stop_words": ["stop", "cancel", "stop that", "kill it"],
+    "stopped_text": "Stopped. Nothing else is coming on that one."
+  },
+
   "limits": {
     "max_replies_per_hour": 40,
     "min_seconds_between_turns": 3,

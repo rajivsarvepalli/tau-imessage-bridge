@@ -7,7 +7,11 @@
 
 use std::io::Read;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use wait_timeout::ChildExt;
 
@@ -20,11 +24,14 @@ pub struct Exec {
     pub stderr: String,
     pub code: i32,
     pub timed_out: bool,
+    /// Stopped on purpose, by an operator who changed their mind. Different from `timed_out`:
+    /// nothing went wrong, and an apology is the wrong answer to "stop".
+    pub cancelled: bool,
 }
 
 impl Exec {
     pub fn ok(&self) -> bool {
-        self.code == 0 && !self.timed_out
+        self.code == 0 && !self.timed_out && !self.cancelled
     }
 
     /// Everything the child said, folded onto one line and capped. This is what lands in the log
@@ -45,6 +52,27 @@ pub fn guarded() -> bool {
 
 fn join(argv: &[String]) -> String {
     argv.to_vec().join(" ")
+}
+
+/// A request to stop a child that is already running.
+///
+/// Cloning gives another handle to the same flag, so the loop can hold one end — and act on a
+/// "stop" text from the operator — while the thread that spawned the child watches the other.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
 }
 
 /// Run `argv` to completion or to `timeout`, capturing both streams.
@@ -90,6 +118,46 @@ pub fn run_unguarded_with_env(
     cwd: Option<&str>,
     extra_env: &[(String, String)],
 ) -> Result<Exec> {
+    run_inner(argv, timeout, cwd, extra_env, None)
+}
+
+/// As [`run`], and stoppable while it runs.
+///
+/// This is what makes "text me when it is done, and I can call it off" true: the child is in its own
+/// process group, so killing it takes the harness *and* whatever it had started — the build, the
+/// test run — rather than leaving an orphan holding the repository.
+pub fn run_cancellable(
+    argv: &[String],
+    timeout: f64,
+    cwd: Option<&str>,
+    cancel: &Cancel,
+) -> Result<Exec> {
+    if guarded() {
+        return Err(Error::Exec(format!(
+            "test guard: refusing to run [{}]. Point the caller at a stub binary.",
+            join(argv)
+        )));
+    }
+    run_unguarded_cancellable(argv, timeout, cwd, cancel)
+}
+
+/// The cancellable runner without the test-guard check, for proving this module's own behaviour.
+pub fn run_unguarded_cancellable(
+    argv: &[String],
+    timeout: f64,
+    cwd: Option<&str>,
+    cancel: &Cancel,
+) -> Result<Exec> {
+    run_inner(argv, timeout, cwd, &[], Some(cancel))
+}
+
+fn run_inner(
+    argv: &[String],
+    timeout: f64,
+    cwd: Option<&str>,
+    extra_env: &[(String, String)],
+    cancel: Option<&Cancel>,
+) -> Result<Exec> {
     let Some((first, rest)) = argv.split_first() else {
         return Err(Error::Exec("nothing to run".into()));
     };
@@ -105,6 +173,9 @@ pub fn run_unguarded_with_env(
     for (key, value) in extra_env {
         command.env(key, value);
     }
+    // Its own process group, so a kill reaches the whole tree rather than just the direct child.
+    #[cfg(unix)]
+    command.process_group(0);
     let mut child = command.spawn().map_err(|exc| {
         if exc.kind() == std::io::ErrorKind::NotFound {
             Error::Exec(format!("executable not found: {first}"))
@@ -119,22 +190,23 @@ pub fn run_unguarded_with_env(
     let err_reader = child.stderr.take().map(spawn_drain);
 
     let mut timed_out = false;
+    let mut cancelled = false;
     // `timeout <= 0` means "wait as long as it takes", which is what a five-hour build needs. The
     // pipes are already draining on their own threads, so the only thing that can hold here is the
     // child itself working, and a kill-on-timer would be the bug rather than the safety net.
-    let status = if timeout <= 0.0 {
+    let status = if timeout <= 0.0 && cancel.is_none() {
         match child.wait() {
             Ok(status) => Some(status),
             Err(exc) => return Err(Error::Exec(format!("waiting on {first}: {exc}"))),
         }
-    } else {
+    } else if cancel.is_none() {
         match child.try_wait() {
             Ok(Some(status)) => Some(status),
             Ok(None) => match child.wait_timeout(Duration::from_secs_f64(timeout.max(0.1))) {
                 Ok(Some(status)) => Some(status),
                 Ok(None) => {
                     timed_out = true;
-                    let _ = child.kill();
+                    let _ = kill_group(&mut child);
                     let _ = child.wait();
                     None
                 }
@@ -142,9 +214,52 @@ pub fn run_unguarded_with_env(
             },
             Err(exc) => return Err(Error::Exec(format!("waiting on {first}: {exc}"))),
         }
+    } else {
+        // A turn that can be stopped is polled, not slept through: 100 ms is nothing next to a task
+        // measured in minutes, and it is what makes "STOP" land while the harness is mid-build.
+        let deadline = if timeout > 0.0 {
+            crate::paths::now() + timeout
+        } else {
+            f64::INFINITY
+        };
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {}
+                Err(exc) => return Err(Error::Exec(format!("waiting on {first}: {exc}"))),
+            }
+            if cancel.map(|c| c.cancelled()).unwrap_or(false) {
+                cancelled = true;
+                let _ = kill_group(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+            if crate::paths::now() >= deadline {
+                timed_out = true;
+                let _ = kill_group(&mut child);
+                let _ = child.wait();
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     };
     let stdout = out_reader.map(join_reader).unwrap_or_default();
     let stderr = err_reader.map(join_reader).unwrap_or_default();
+    if cancelled {
+        return Ok(Exec {
+            stdout,
+            stderr: if stderr.trim().is_empty() {
+                "stopped on request".to_string()
+            } else {
+                stderr
+            },
+            // 143 is what a process killed by SIGTERM reports. It is a convention, not a claim about
+            // the signal the child saw, and callers only ever compare it against 0.
+            code: 143,
+            timed_out: false,
+            cancelled: true,
+        });
+    }
     if timed_out {
         // The stall *is* the diagnosis: a blocked permission dialog looks exactly like this, and
         // a caller that only saw "code 124" would send the operator looking in the wrong place.
@@ -161,6 +276,7 @@ pub fn run_unguarded_with_env(
             },
             code: 124,
             timed_out: true,
+            cancelled: false,
         });
     }
     // A child killed by a signal has no exit code. Reporting 1 keeps "did it work" a single
@@ -171,7 +287,24 @@ pub fn run_unguarded_with_env(
         stderr,
         code,
         timed_out: false,
+        cancelled: false,
     })
+}
+
+/// Kill the child and everything it started. The child is its own process group leader (see
+/// `run_inner`), so the negative pid is the whole tree.
+fn kill_group(child: &mut std::process::Child) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let pid = child.id() as i32;
+        // SAFETY: `killpg` on a pid this process spawned. Killing the group is the point.
+        let rc = unsafe { libc::killpg(pid, libc::SIGKILL) };
+        if rc == 0 {
+            return Ok(());
+        }
+    }
+    let _ = child.kill();
+    Ok(())
 }
 
 fn spawn_drain<R: Read + Send + 'static>(reader: R) -> std::thread::JoinHandle<String> {
