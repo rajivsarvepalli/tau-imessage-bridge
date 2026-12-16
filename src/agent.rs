@@ -59,8 +59,22 @@ pub const TAIL: &str = concat!(
     "Reply now. Your entire answer is delivered as the iMessage and nothing else is sent. ",
     "One line by default, two at most, plain text, no markdown, and never open by restating ",
     "what they wrote. A link that is the answer goes on its own final line as a bare URL.\n",
-    "{split}If a reaction already settled it, answer NO_REPLY.",
+    "{split}Budget, stated as a number because the bridge enforces it: {budget} If it will not fit, ",
+    "cut the preamble, the hedge and the second example — never the number, the name or the link ",
+    "that answers. ",
+    "If a reaction already settled it, answer NO_REPLY.",
 );
+
+/// The shape of the text `{budget}` is filled with, in [`tail`].
+fn budget_line(config: &Config) -> String {
+    format!(
+        "{target} characters is the target, {hard} characters and {bubbles} bubble(s) are the \
+         ceiling; anything past the target goes back to be cut before it is sent",
+        target = config.soft_max_chars,
+        hard = config.reply_max_chars,
+        bubbles = config.max_bubbles,
+    )
+}
 
 pub const SPLIT_HINT: &str = "More than one bubble is allowed: put %s alone on its own line between them. Use it where the\nanswer has genuinely separate parts — what happened, what you did next, what you need from\nthem — not as decoration, and never send the marker itself.\n";
 
@@ -72,6 +86,7 @@ pub fn tail(config: &Config) -> String {
         SPLIT_HINT.replace("%s", config.split_token.trim())
     };
     TAIL.replace("{split}", &hint)
+        .replace("{budget}", &budget_line(config))
 }
 
 /// The first response. One short call, asked on its own so the acknowledgement does not wait on
@@ -319,6 +334,25 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
 /// reaction choice is not part of the thread's conversation, and continuing that session would mix
 /// a throwaway classification into the real history.
 pub fn picker_argv(config: &Config, prompt: &str) -> Vec<String> {
+    one_shot_argv(
+        config,
+        prompt,
+        config.ack_pick_timeout,
+        &config.ack_pick_model,
+        &config.ack_pick_thinking,
+    )
+}
+
+/// A call that answers about the text in front of it and nothing else. Both the picker and the
+/// rewrite go through here: neither is part of the thread's conversation, so both drop the session
+/// and the tools, and both are bounded in seconds rather than minutes.
+pub fn one_shot_argv(
+    config: &Config,
+    prompt: &str,
+    timeout: f64,
+    model: &Option<String>,
+    thinking: &str,
+) -> Vec<String> {
     let binary = paths::which(&config.agent_binary)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| config.agent_binary.clone());
@@ -336,11 +370,11 @@ pub fn picker_argv(config: &Config, prompt: &str) -> Vec<String> {
         "--max-turns".into(),
         "1".into(),
         "--timeout".into(),
-        format!("{:.0}", config.ack_pick_timeout),
+        format!("{timeout:.0}"),
         "--thinking".into(),
-        config.ack_pick_thinking.clone(),
+        thinking.to_string(),
     ];
-    if let Some(model) = &config.ack_pick_model {
+    if let Some(model) = model {
         argv.push("--model".into());
         argv.push(model.clone());
     }
@@ -484,6 +518,96 @@ pub fn pick_reaction(
 ) -> (Option<String>, String) {
     let response = first_response(config, text, harness);
     (response.tapback, response.reason)
+}
+
+/// The first words of [`TIGHTEN_PROMPT`], and the way a caller (or a test double) tells a rewrite
+/// apart from the picker's one-word call, since both are sessionless.
+pub const TIGHTEN_MARKER: &str = "Cut this iMessage answer";
+
+/// The rewrite pass. It runs after the work is finished, so it cannot change what the answer says
+/// — only how much of it arrives.
+pub const TIGHTEN_PROMPT: &str = r#"Cut this iMessage answer to {limit} characters or fewer.
+
+Keep: the point, every number, name, date, price, path and link, and anything the answer would be
+wrong without. Cut: the preamble, the recap, the hedge, the second example, the closing pleasantry.
+Say the point first. Do not add a word, do not answer the question again, do not mention the cut.
+
+If the whole thing was only ever a restatement of what the other person said, answer NO_REPLY.
+
+Answer with the shortened text and nothing else.
+
+<answer>
+{body}
+</answer>"#;
+
+pub fn tighten_argv(config: &Config, prompt: &str) -> Vec<String> {
+    one_shot_argv(
+        config,
+        prompt,
+        config.compress_timeout,
+        &config.ack_pick_model,
+        &config.ack_pick_thinking,
+    )
+}
+
+/// Ask the harness to cut an answer that ran long. `None` means "send what you have": a rewrite that
+/// failed, dawdled, came back longer, or dropped the link is worse than a long message.
+pub fn tighten(config: &Config, text: &str, harness: &dyn Harness) -> Option<String> {
+    let original = text.trim();
+    if original.is_empty() {
+        return None;
+    }
+    let prompt = TIGHTEN_PROMPT
+        .replace("{limit}", &config.soft_max_chars.to_string())
+        .replace("{body}", original);
+    let argv = tighten_argv(config, &prompt);
+    let result = harness
+        .run(
+            &argv,
+            config.compress_timeout + 15.0,
+            Some(&config.work_root),
+        )
+        .ok()?;
+    if result.timed_out || result.code != 0 {
+        return None;
+    }
+    keep_shorter(original, Some(result.stdout.trim()), config.soft_max_chars)
+}
+
+/// Whether a rewrite earns its place. Pure, because every way a model can spoil a cut — paraphrase
+/// it, pad it, lose the URL, hand back the label — is a decision, not a subprocess.
+pub fn keep_shorter(original: &str, candidate: Option<&str>, limit: usize) -> Option<String> {
+    let cut = candidate?.trim();
+    if cut.is_empty() || cut.eq_ignore_ascii_case("NO_REPLY") || cut.contains("```") {
+        return None;
+    }
+    if cut.chars().count() >= original.chars().count() {
+        // Not a cut. A rewrite that grew is the model answering again instead of trimming.
+        return None;
+    }
+    if cut.chars().count() * 4 < original.chars().count() {
+        // Losing more than three quarters of it is not a trim, it is a different message — and
+        // usually the model handing back one word instead of doing the work.
+        return None;
+    }
+    if cut.chars().count() > limit + 2 {
+        // Two of slack for the ellipsis `truncate` may add; the budget is still the point.
+        return None;
+    }
+    let (_, links) = split_trailing_links(original);
+    if links.iter().any(|url| !cut.contains(url)) {
+        return None;
+    }
+    let cut = label()
+        .replace(cut, "")
+        .trim()
+        .trim_matches('"')
+        .trim()
+        .to_string();
+    if cut.is_empty() {
+        return None;
+    }
+    Some(cut)
 }
 
 /// The turn's argv. Every flag here is load-bearing: `--cwd` is what gives a thread its own

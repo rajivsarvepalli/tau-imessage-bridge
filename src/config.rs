@@ -266,10 +266,16 @@ pub struct Config {
     /// How many bubbles one answer may become. Anything past the last one is joined into it rather
     /// than dropped: fewer texts, no lost information.
     pub max_bubbles: usize,
-    /// Above this many characters the reply is logged as `verbose_reply`. It still goes out — the
-    /// point is that drift in the model's brevity is visible in the log, not that the bridge should
-    /// silently rewrite somebody's answer.
+    /// Above this many characters the reply is logged as `verbose_reply`, and — unless
+    /// [`Config::compress_reply`] is on — it is one cheap call away from being cut.
     pub soft_max_chars: usize,
+    /// An answer past `soft_max_chars` gets one more harness call whose only job is to shorten it.
+    /// The rewrite is dropped, and the long answer sent, if it is not shorter, is over budget, or
+    /// loses a link that was in the original.
+    pub compress_reply: bool,
+    /// Wall-clock budget for that rewrite. A slow pass costs the thread its rhythm, so the long
+    /// answer goes out rather than waiting on a shorter one.
+    pub compress_timeout: f64,
     pub failure_text: String,
     pub typing_placeholder: String,
     pub typing_indicator: bool,
@@ -580,6 +586,8 @@ impl Config {
             split_token: reply.str_or("split_token", ""),
             max_bubbles: reply.i64_or("max_bubbles", 2).clamp(1, 10) as usize,
             soft_max_chars: reply.i64_or("soft_max_chars", 220).max(0) as usize,
+            compress_reply: reply.bool_or("compress", true),
+            compress_timeout: reply.f64_or("compress_timeout_seconds", 20.0),
             failure_text: reply.str_or(
                 "failure_text",
                 "Something broke on my end. Try again in a minute.",
@@ -667,6 +675,10 @@ impl Config {
                 ),
             )?;
         }
+        require(
+            self.compress_timeout >= 2.0,
+            "reply.compress_timeout_seconds must be at least 2 seconds",
+        )?;
         require(
             self.ack_pick_timeout >= 2.0,
             "ack.pick_timeout_seconds must be at least 2",

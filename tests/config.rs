@@ -123,6 +123,10 @@ fn silly_numbers_are_rejected_with_the_key_that_is_wrong() {
             "rose",
         ),
         (json!({"reply": {"max_chars": 12}}), "max_chars"),
+        (
+            json!({"reply": {"compress_timeout_seconds": 1.0}}),
+            "compress_timeout_seconds",
+        ),
         (json!({"agent": {"timeout_seconds": 5}}), "timeout_seconds"),
         (
             json!({"reply": {"typing_interval_seconds": 0.1}}),
@@ -320,4 +324,21 @@ fn a_turn_may_run_without_any_deadline() {
             .contains("0 (never time out) or at least 15"),
         "{error}"
     );
+}
+
+#[test]
+fn the_rewrite_pass_is_on_by_default_and_can_be_switched_off() {
+    let f = fixture(json!({}));
+    assert!(
+        f.config.compress_reply,
+        "brevity is enforced unless the operator turns it off"
+    );
+    assert_eq!(f.config.compress_timeout, 20.0);
+    assert_eq!(f.config.soft_max_chars, 220, "the target has a number");
+    let off = fixture(json!({"reply": {
+        "compress": false,
+        "compress_timeout_seconds": 45.0
+    }}));
+    assert!(!off.config.compress_reply);
+    assert_eq!(off.config.compress_timeout, 45.0);
 }
