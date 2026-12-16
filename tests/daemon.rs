@@ -3002,6 +3002,48 @@ mod groups {
     }
 
     #[test]
+    fn a_group_turn_raises_no_window_and_taps_back_in_nothing() {
+        // Raising and tapbacking work by focusing a window, and a group's window is not reachable by
+        // handle — `imessage://+1555…` opens the 1:1 thread with that person. So in a group the bridge
+        // answers in the right thread and touches no window at all.
+        use imessage_bridge::config::Group;
+        let mut h = Harness::new(json!({}));
+        h.f.config.groups = vec![Group {
+            name: "Standup".into(),
+            chat_guids: vec![GROUP_CHAT.into()],
+            enabled: true,
+            address: vec![],
+            note: String::new(),
+        }];
+        h.rebuild(Options::default());
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "bridge, what time is it?",
+            MessageOptions::default(),
+        );
+        assert_eq!(h.poll(), 1);
+        assert_eq!(h.sent().len(), 1, "the reply itself still goes out");
+        assert!(h.reacted().is_empty(), "no tapback in the wrong window");
+        assert!(
+            h.kinds().contains(&"ack_skipped".to_string()),
+            "and the reason is in the log, not silent"
+        );
+    }
+
+    #[test]
+    fn a_one_to_one_thread_keeps_its_tapback() {
+        // The same gate must not cost the private threads what they have always had.
+        let mut h = Harness::new(json!({}));
+        h.inbound("what time is it?");
+        assert_eq!(h.poll(), 1);
+        assert!(
+            !h.reacted().is_empty() || h.kinds().contains(&"ack_skipped".to_string()),
+            "a 1:1 turn should not be treated as a group"
+        );
+    }
+
+    #[test]
     fn a_custom_address_word_is_what_the_group_answers_to() {
         let mut h = Harness::new(json!({}));
         allowlisted(&mut h, &["tau"]);

@@ -426,6 +426,13 @@ guid rather than by the speaker, so a group has one assistant with one memory in
 session continued under whoever happened to type first — and a group cannot read or overwrite a
 person's 1:1 workspace by mentioning it.
 
+One thing is withheld there on purpose: **no tapbacks and no typing indicator in a group**. Both work
+by focusing a window, and a group's window is not reachable by handle — `imessage://+1555…` opens the
+1:1 conversation with that person. Reacting in the wrong thread, in front of colleagues, is a worse
+failure than not reacting, so the bridge answers the group and touches no window at all. The reply
+itself is addressed by chat id and lands in the right thread. `bridge logs` says `ack_skipped` once an
+hour per group so the silence is explainable, and `mark as read` is skipped for the same reason.
+
 Two consequences worth knowing before you allowlist a thread. An @-mention of the operator *is* an
 @-mention of the bridge: in a group, `@Rajiv` reaches both the person and the thing that answers as
 them, which is why replies there are short and why `pause` exists. And every reply is public: it is
@@ -532,7 +539,7 @@ let bridge = Bridge::with_wiring(
 
 `send::Delivery` covers outbound text, tapbacks, the typing pulse and the Automation check, so a
 test — or a different transport — can record instead of sending. `agent::Harness` covers the model
-call. The suite is built entirely on those two: 561 tests, no Messages, no model, no network, and an
+call. The suite is built entirely on those two: 563 tests, no Messages, no model, no network, and an
 `IBRIDGE_TEST_GUARD` that makes any accidental spawn fail in milliseconds instead of an hour later.
 
 ## Updating
@@ -584,7 +591,7 @@ src/            config, db, state, agent, react, send, media, schedule, workspac
 native/         ibreact.swift (tapbacks via Accessibility), ibridge_main.swift (bundle launcher)
 applescript/    send.applescript, attach.applescript, open.applescript
 rules/          operator.example.md — the system prompt, written by you
-tests/          561 tests: fakes for chat.db, the harness and Messages
+tests/          563 tests: fakes for chat.db, the harness and Messages
 scripts/        install.sh, uninstall.sh, build-react.sh, test.sh
 ```
 

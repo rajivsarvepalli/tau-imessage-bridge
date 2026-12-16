@@ -1390,7 +1390,11 @@ impl Bridge {
             continue_session: turn_number > 1,
             plan: entry.plan.clone(),
             fake_reply: self.options.fake_reply.clone(),
-            typing_indicator: !self.options.dry_run && config.typing_indicator,
+            // The typing pulse types into the focused composer, which in a group belongs to whoever's
+            // window is up. Never pulse for a group turn.
+            typing_indicator: !self.options.dry_run
+                && config.typing_indicator
+                && !entry.contact.in_group(),
             typing_interval: config.typing_interval,
         }))
     }
@@ -2040,12 +2044,35 @@ impl Bridge {
     /// Apple's store risks the sync that keeps it, so this opens the conversation the way a person
     /// would. Messages' own unread bookkeeping does the rest, and the next poll shows whether
     /// `date_read` actually flipped.
+    /// Say once an hour per thread why an acknowledgement was withheld, so the reason is discoverable
+    /// without a line for every message in a busy group.
+    fn note_ack_skipped(&mut self, entry: &Pending, why: &str) {
+        let key = format!("ackskipped:{}", entry.chat_guid);
+        if crate::paths::now() - self.state.last_notice(&key) < 3600.0 {
+            return;
+        }
+        self.state.mark_notice(&key);
+        log(
+            &self.config.log_dir,
+            "info",
+            "ack_skipped",
+            vec![("chat", json!(entry.chat_guid)), ("why", json!(why))],
+        );
+    }
+
     pub fn mark_read(&mut self, entry: &mut Pending) {
         if entry.read_marked || !self.config.ack_mark_read {
             return;
         }
         entry.read_marked = true;
         if entry.messages.last().map(Msg::read).unwrap_or(false) {
+            return;
+        }
+        if entry.contact.in_group() {
+            // Raising a thread is done by handle, and in a group that opens the 1:1 conversation with
+            // that person, not the room. Marking the group read is not worth yanking the operator's
+            // Messages to the wrong window.
+            self.note_ack_skipped(entry, "group");
             return;
         }
         if self.options.dry_run {
@@ -2125,6 +2152,14 @@ impl Bridge {
             || !self.config.ack_enabled
             || self.config.ack_method == "none"
         {
+            return;
+        }
+        if entry.contact.in_group() {
+            // A tapback is put on the newest bubble of the *focused* window, and a group's window is
+            // not reachable by handle. Reacting in the wrong conversation, in front of other people,
+            // is a worse failure than not reacting. The reply itself still lands in the group: only
+            // the window-based acknowledgement is withheld.
+            self.note_ack_skipped(entry, "group");
             return;
         }
         let (tapback, reason, plan) = self.choose_reaction(entry, text);
