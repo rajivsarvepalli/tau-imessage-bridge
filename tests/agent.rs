@@ -1551,6 +1551,8 @@ fn the_shipped_rules_name_the_scheduling_commands() {
         "bridge unschedule",
         "bridge schedules",
         "the reminder does not exist",
+        "You answer when you are addressed",
+        "worse there than in a private thread",
     ] {
         assert!(text.contains(needle), "{needle} left the rules file");
     }

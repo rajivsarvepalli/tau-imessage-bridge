@@ -410,3 +410,75 @@ fn a_huge_log_directory_is_a_warning_not_a_failure() {
     assert!(rendered.contains("[warn]"), "{rendered}");
     assert!(rendered.contains("fix:"), "{rendered}");
 }
+
+// -- groups -----------------------------------------------------------------
+
+/// `chats()` windows by recency, so a thread the check is meant to find has to have been seen
+/// recently. The fake's default stamp is a fixed date in the past.
+fn recent() -> support::MessageOptions {
+    support::MessageOptions {
+        unix_time: imessage_bridge::paths::now(),
+        ..Default::default()
+    }
+}
+
+fn group_config(guid: &str) -> serde_json::Value {
+    serde_json::json!({"groups": [{"name": "Standup", "chat_guids": [guid]}]})
+}
+
+#[test]
+fn no_groups_configured_is_not_a_problem() {
+    let f = fixture(json!({}));
+    let check = doctor::check_groups(&f.config);
+    assert!(check.ok);
+    assert!(check.detail.contains("none configured"), "{}", check.detail);
+}
+
+#[test]
+fn a_group_naming_a_real_thread_checks_out() {
+    let mut fake = FakeDatabase::new();
+    fake.message(
+        "iMessage;+;chat900",
+        "+15551234567",
+        "standup in 5",
+        recent(),
+    );
+    let f = support::fixture_with_db(group_config("iMessage;+;chat900"), &fake.path);
+    let check = doctor::check_groups(&f.config);
+    assert!(check.ok, "{}", check.detail);
+    assert!(
+        check.detail.contains("each matching a thread"),
+        "{}",
+        check.detail
+    );
+}
+
+#[test]
+fn a_group_naming_no_thread_is_reported_with_the_guid_command() {
+    // A pasted-wrong guid otherwise means the bridge is silent in that thread forever, with no error
+    // anywhere to explain it.
+    let mut fake = FakeDatabase::new();
+    fake.message(
+        "iMessage;+;chat900",
+        "+15551234567",
+        "standup in 5",
+        recent(),
+    );
+    let f = support::fixture_with_db(group_config("iMessage;+;chat000"), &fake.path);
+    let check = doctor::check_groups(&f.config);
+    assert!(!check.ok, "{}", check.detail);
+    assert!(check.detail.contains("Standup"), "{}", check.detail);
+    assert!(
+        check.fix.contains("bridge chats --groups"),
+        "the fix must name the command: {}",
+        check.fix
+    );
+}
+
+#[test]
+fn an_unreadable_database_does_not_call_every_group_wrong() {
+    let f = fixture(group_config("iMessage;+;chat900"));
+    let check = doctor::check_groups(&f.config);
+    assert!(check.ok, "no store means no opinion: {}", check.detail);
+    assert!(check.detail.contains("unchecked"), "{}", check.detail);
+}

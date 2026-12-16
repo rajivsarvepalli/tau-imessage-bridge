@@ -329,7 +329,7 @@ fn chats_lists_only_direct_threads() {
             ..Default::default()
         },
     );
-    let rows = store.chats(10, 30);
+    let rows = store.chats(10, 30, false);
     assert_eq!(
         rows.iter()
             .map(|row| row.identifier.clone())
@@ -407,4 +407,106 @@ fn zero_and_absent_are_both_1970() {
 
 fn paths_now() -> f64 {
     imessage_bridge::paths::now()
+}
+
+// -- mentions, in both shapes Apple has used -------------------------------
+
+fn mention_row(store: &mut imessage_bridge::db::ChatStore) -> Vec<String> {
+    store
+        .rows_after(0, 10)
+        .into_iter()
+        .find(|msg| !msg.mentions.is_empty())
+        .map(|msg| msg.mentions)
+        .unwrap_or_default()
+}
+
+#[test]
+fn mentions_are_read_from_a_blob_column() {
+    let mut fake = FakeDatabase::new();
+    fake.message(
+        "iMessage;+;chat77",
+        FRIEND,
+        "hey @bridge",
+        MessageOptions {
+            mentions: vec!["+15550000001".into()],
+            ..Default::default()
+        },
+    );
+    let mut store = ChatStore::open(&fake.path).expect("opens");
+    assert_eq!(mention_row(&mut store), vec!["+15550000001".to_string()]);
+}
+
+#[test]
+fn mentions_are_read_from_a_text_column_too() {
+    // The reader used to ask for one Rust type only, and a TEXT store then looks exactly like a
+    // conversation where nobody mentioned the bridge — so the bridge stops answering in groups and
+    // nothing anywhere says why.
+    let mut fake = FakeDatabase::new();
+    fake.mentions_as_text = true;
+    fake.message(
+        "iMessage;+;chat77",
+        FRIEND,
+        "hey @bridge",
+        MessageOptions {
+            mentions: vec!["+15550000001".into()],
+            ..Default::default()
+        },
+    );
+    let mut store = ChatStore::open(&fake.path).expect("opens");
+    assert_eq!(mention_row(&mut store), vec!["+15550000001".to_string()]);
+}
+
+#[test]
+fn a_group_row_carries_the_message_it_replies_to() {
+    let mut fake = FakeDatabase::new();
+    fake.message(
+        "iMessage;+;chat77",
+        "",
+        "the plan is nine",
+        MessageOptions {
+            from_me: true,
+            guid: Some("p:0:PARENT".into()),
+            ..Default::default()
+        },
+    );
+    fake.message(
+        "iMessage;+;chat77",
+        FRIEND,
+        "and after that?",
+        MessageOptions {
+            reply_to: Some("p:0:PARENT".into()),
+            ..Default::default()
+        },
+    );
+    let mut store = ChatStore::open(&fake.path).expect("opens");
+    let rows = store.rows_after(0, 10);
+    let reply = rows.iter().find(|msg| !msg.reply_to.is_empty());
+    assert_eq!(
+        reply.map(|msg| msg.reply_to.clone()),
+        Some("p:0:PARENT".to_string()),
+        "the reply's parent must be identifiable by guid"
+    );
+}
+
+#[test]
+fn a_1to1_row_does_not_pay_for_group_columns() {
+    // mentions/reply_to are read per row and only where they can matter; a 1:1 row leaves them empty
+    // without touching the extra tables.
+    let mut fake = FakeDatabase::new();
+    fake.message(
+        FRIEND_CHAT,
+        FRIEND,
+        "hi",
+        MessageOptions {
+            mentions: vec!["+15550000001".into()],
+            ..Default::default()
+        },
+    );
+    let mut store = ChatStore::open(&fake.path).expect("opens");
+    let rows = store.rows_after(0, 10);
+    assert_eq!(rows.len(), 1);
+    assert!(
+        rows[0].mentions.is_empty(),
+        "a 1:1 thread does not look mentions up at all"
+    );
 }

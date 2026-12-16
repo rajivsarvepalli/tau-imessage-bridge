@@ -93,6 +93,12 @@ pub struct Contact {
     pub note: String,
     #[serde(default)]
     pub chat_guids: Vec<String>,
+    /// Set when this entry is being used for a turn *in a group*: the tier, tools and limits are the
+    /// speaker's, but the workspace and the session belong to the group. Without the split, a group
+    /// turn would continue one person's private conversation and write its files in their directory.
+    /// Not a config key — it is stamped by the loop when a group message becomes a turn.
+    #[serde(skip)]
+    pub group_chat: String,
 }
 
 /// What each tier may do when the contact itself names no tool list.
@@ -140,6 +146,33 @@ impl TierTools {
     }
 }
 
+/// The `groups` block. Each entry has to name at least one chat guid: a group that matches no thread
+/// is a row that silently does nothing, which is worse than a config error at load.
+fn parse_groups(raw: &Value) -> Result<Vec<Group>> {
+    let mut groups: Vec<Group> = Vec::new();
+    for (index, entry) in raw.list("groups").into_iter().enumerate() {
+        let mut group: Group = serde_json::from_value(entry.clone()).map_err(|exc| {
+            Error::Config(format!("groups[{index}] is not a valid group entry: {exc}"))
+        })?;
+        if group.chat_guids.iter().all(|guid| guid.trim().is_empty()) {
+            return Err(Error::Config(format!(
+                "groups[{index}] names no chat_guids, so it could never match a thread. List the \
+                 guid from `bridge chats --groups`."
+            )));
+        }
+        group.chat_guids.retain(|guid| !guid.trim().is_empty());
+        if group.name.trim().is_empty() {
+            group.name = group
+                .chat_guids
+                .first()
+                .map(|guid| guid.rsplit(';').next().unwrap_or("group").to_string())
+                .unwrap_or_else(|| "group".to_string());
+        }
+        groups.push(group);
+    }
+    Ok(groups)
+}
+
 /// `agent.tier_tools`, or the defaults. A typo in a tier name is an error rather than a silent
 /// "no ceiling for that one", because the failure it prevents is the loud kind.
 fn parse_tier_tools(agent: &Value) -> Result<TierTools> {
@@ -184,6 +217,62 @@ fn parse_tier_tools(agent: &Value) -> Result<TierTools> {
     Ok(tools)
 }
 
+/// One allowlisted group thread.
+///
+/// A group is *not* a correspondent: it has no tier and no tools of its own. The person who
+/// addressed the bridge supplies the tier and the capability ceiling, and the group supplies only
+/// where the words land and what counts as being spoken to. That separation is the whole design: in
+/// a room with other people, the bridge speaks as the operator and at the operator's request, and a
+/// stranger in the group cannot ask it for anything.
+#[derive(Debug, Clone, Default, PartialEq, serde::Deserialize)]
+pub struct Group {
+    #[serde(default)]
+    pub name: String,
+    /// The chat guid(s) of the thread, as `bridge chats --groups` prints them.
+    #[serde(default)]
+    pub chat_guids: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Words that count as addressing it, matched as the first word of a message (and as `@word`).
+    /// Defaults to [`DEFAULT_ADDRESS`].
+    #[serde(default)]
+    pub address: Vec<String>,
+    #[serde(default)]
+    pub note: String,
+}
+
+/// What a group member has to say, as the first word, to get a reply. Deliberately small: the bridge
+/// answers when it is spoken to, not when the conversation mentions something it could comment on.
+pub const DEFAULT_ADDRESS: [&str; 1] = ["bridge"];
+
+impl Group {
+    pub fn matches_chat(&self, chat_guid: &str) -> bool {
+        self.enabled
+            && self
+                .chat_guids
+                .iter()
+                .any(|guid| same_chat_guid(guid, chat_guid))
+    }
+
+    /// The words this group answers to, or the defaults when the entry names none.
+    pub fn address_words(&self) -> Vec<String> {
+        let words: Vec<String> = self
+            .address
+            .iter()
+            .map(|word| word.trim().to_lowercase())
+            .filter(|word| !word.is_empty())
+            .collect();
+        if words.is_empty() {
+            DEFAULT_ADDRESS
+                .iter()
+                .map(|word| word.to_string())
+                .collect()
+        } else {
+            words
+        }
+    }
+}
+
 fn default_tier() -> String {
     "trusted".to_string()
 }
@@ -193,6 +282,11 @@ fn default_true() -> bool {
 }
 
 impl Contact {
+    /// Whether this contact stands for a group turn rather than a 1:1 thread.
+    pub fn in_group(&self) -> bool {
+        !self.group_chat.is_empty()
+    }
+
     pub fn keys(&self) -> Vec<(String, String)> {
         self.handles.iter().map(|h| handle_key(h)).collect()
     }
@@ -238,6 +332,40 @@ impl Contact {
         theirs.sort();
         mine == theirs
     }
+}
+
+/// Eight hex characters standing for a chat guid, so a group's directory cannot collide with a
+/// contact's that happens to slugify the same way.
+fn guid_hash(guid: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(guid.trim().to_lowercase().as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Do these name the same thread? Apple writes group guids with and without the service prefix
+/// depending on which table asked, so either may be a suffix of the other. The length floor is what
+/// stops somebody typing `"chat"` and allowlisting every group on the machine.
+pub fn same_chat_guid(configured: &str, chat_guid: &str) -> bool {
+    let configured = configured.trim();
+    let chat_guid = chat_guid.trim();
+    if configured.is_empty() || chat_guid.is_empty() {
+        return false;
+    }
+    if configured == chat_guid {
+        return true;
+    }
+    let (short, long) = if configured.len() <= chat_guid.len() {
+        (configured, chat_guid)
+    } else {
+        (chat_guid, configured)
+    };
+    short.len() >= 8 && long.ends_with(short)
 }
 
 /// Eight hex characters standing for one contact's identity: every handle they have, plus their
@@ -489,6 +617,8 @@ pub struct Config {
     pub app_bundle: String,
 
     pub contacts: Vec<Contact>,
+    /// Group threads the bridge may speak in, and what counts as addressing it there.
+    pub groups: Vec<Group>,
 }
 
 /// Lenient lookups over a JSON object. A wrong type reads as "absent" and takes the default,
@@ -713,6 +843,8 @@ impl Config {
                             .collect()
                     })
                     .unwrap_or_default(),
+                // Stamped per turn by the loop, never read from config.
+                group_chat: String::new(),
             });
         }
 
@@ -853,6 +985,7 @@ impl Config {
             osascript: helpers.str_or("osascript", "/usr/bin/osascript"),
 
             contacts,
+            groups: parse_groups(&raw)?,
         };
         config.validate()?;
         Ok(config)
@@ -989,6 +1122,13 @@ impl Config {
     /// unique nothing is renamed, so adding a contact cannot reshuffle the threads that already
     /// have history on disk.
     pub fn workspace_key(&self, contact: &Contact) -> String {
+        if contact.in_group() {
+            // One directory per group thread, whatever the turn's tier or which member spoke. People in
+            // a group are talking to one assistant with one memory, not to a separate clone per
+            // speaker; hashing the *thread* rather than the contact is what makes that true.
+            let slug = slugify(&contact.group_chat);
+            return format!("group-{slug}-{}", guid_hash(&contact.group_chat));
+        }
         let slug = contact.slug();
         let clashes = self
             .contacts
@@ -999,6 +1139,23 @@ impl Config {
         } else {
             slug
         }
+    }
+
+    /// The allowlisted group this chat belongs to, if any. Disabled groups are not returned, and
+    /// such a thread is then treated exactly like an unknown one: logged, never answered.
+    pub fn group_for(&self, chat_guid: &str) -> Option<&Group> {
+        self.groups
+            .iter()
+            .find(|group| group.matches_chat(chat_guid))
+    }
+
+    /// Every group chat guid this config knows about, for `bridge chats` to mark the ones already
+    /// allowlisted.
+    pub fn group_chats(&self) -> Vec<String> {
+        self.groups
+            .iter()
+            .flat_map(|group| group.chat_guids.iter().cloned())
+            .collect()
     }
 
     /// The contacts whose work lives in `dir`, for `bridge workspace`.

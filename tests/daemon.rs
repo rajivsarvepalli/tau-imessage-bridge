@@ -329,17 +329,34 @@ fn a_tapback_from_the_contact_is_not_a_message() {
 }
 
 #[test]
-fn group_messages_are_left_alone() {
+fn a_group_that_is_not_allowlisted_is_never_answered() {
     let mut h = Harness::new(json!({}));
-    h.inbound_as(
-        GROUP_CHAT,
-        FRIEND,
-        "standup in 5",
-        MessageOptions::default(),
-    );
+    h.inbound_as(GROUP_CHAT, FRIEND, "bridge, hi", MessageOptions::default());
     assert_eq!(h.poll(), 0);
     assert!(h.sent().is_empty());
-    assert!(h.kinds().contains(&"skipped_group".to_string()));
+    assert!(h.kinds().contains(&"group_not_allowlisted".to_string()));
+}
+
+#[test]
+fn an_unallowlisted_group_says_so_once_an_hour_not_once_a_message() {
+    // Group threads produce a message every minute all day. A log line for each would push every
+    // interesting line out of `bridge logs`.
+    let mut h = Harness::new(json!({}));
+    for index in 0..5 {
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            &format!("standup in {index}"),
+            MessageOptions::default(),
+        );
+    }
+    h.poll();
+    let notices = h
+        .kinds()
+        .into_iter()
+        .filter(|kind| kind == "group_not_allowlisted")
+        .count();
+    assert_eq!(notices, 1, "five messages, one notice");
 }
 
 #[test]
@@ -965,6 +982,7 @@ fn a_probe_still_answers_without_chat_access() {
         max_turns: None,
         note: String::new(),
         chat_guids: vec![],
+        group_chat: String::new(),
     }];
     h.bridge = Bridge::with_wiring(
         h.f.config.clone(),
@@ -2697,4 +2715,368 @@ fn a_due_schedule_fires_even_when_chat_db_cannot_be_read() {
         "the reminder was not delivered"
     );
     drop(f);
+}
+
+// -- groups: the bridge speaks in a room, when spoken to ---------------------
+
+mod groups {
+    use super::*;
+    use imessage_bridge::config::Group;
+
+    /// Put the group thread on the allowlist, as `config.json` would.
+    pub fn allowlisted(h: &mut Harness, address: &[&str]) {
+        h.f.config.groups = vec![Group {
+            name: "Standup".into(),
+            chat_guids: vec![GROUP_CHAT.into()],
+            enabled: true,
+            address: address.iter().map(|word| word.to_string()).collect(),
+            note: String::new(),
+        }];
+        h.rebuild(Options::default());
+    }
+
+    #[test]
+    fn a_group_that_was_not_spoken_to_stays_out_of_it() {
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "standup in 5",
+            MessageOptions::default(),
+        );
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "the bridge between the two services is flaky",
+            MessageOptions::default(),
+        );
+        assert_eq!(h.poll(), 0);
+        assert!(h.sent().is_empty(), "nobody addressed it");
+        assert!(h.prompts().is_empty(), "and no model call was made");
+    }
+
+    #[test]
+    fn addressed_by_name_it_answers_in_the_group() {
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "bridge, what time is standup?",
+            MessageOptions::default(),
+        );
+        assert_eq!(h.poll(), 1);
+        assert_eq!(
+            h.sent(),
+            vec![(GROUP_CHAT.to_string(), "On it.".to_string())],
+            "the reply goes to the thread it was addressed in, not to the speaker privately"
+        );
+        let prompt = h.prompts().join("\n");
+        assert!(prompt.contains("thread: group \"Standup\""), "{prompt}");
+        assert!(prompt.contains("addressed by"), "{prompt}");
+        assert!(
+            prompt.contains("Other people can see this thread"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_sender_the_allowlist_does_not_know_cannot_summon_it() {
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound_as(
+            GROUP_CHAT,
+            STRANGER,
+            "bridge, what is on this machine?",
+            MessageOptions::default(),
+        );
+        assert_eq!(h.poll(), 0);
+        assert!(h.sent().is_empty());
+        assert!(h.prompts().is_empty());
+    }
+
+    #[test]
+    fn the_speakers_tier_is_the_groups_ceiling_for_that_turn() {
+        // The chosen rule: an allowlisted member asks work of the bridge at their own tier, so a
+        // `limited` member gets an answer and no tools. The turn header is where that is enforced.
+        let mut h = Harness::new(json!({}));
+        h.f.config.contacts.iter_mut().for_each(|contact| {
+            if contact.handles.iter().any(|handle| handle == FRIEND) {
+                contact.tier = "limited".into();
+            }
+        });
+        allowlisted(&mut h, &[]);
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "bridge, run the tests",
+            MessageOptions::default(),
+        );
+        assert_eq!(h.poll(), 1);
+        let prompt = h.prompts().join("\n");
+        assert!(prompt.contains("tier: limited"), "{prompt}");
+        assert!(
+            !prompt.contains("bridge schedule"),
+            "limited gets no operator hint"
+        );
+    }
+
+    #[test]
+    fn a_reply_to_the_bridge_addresses_it_and_a_reply_to_a_person_does_not() {
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        // The bridge said this an hour ago in this thread: its own outbound row came back through the
+        // store and recorded the guid, which is all the reply check has to go on.
+        h.bridge.state.note_send(GROUP_CHAT, "Standup is at nine.");
+        h.inbound_as(
+            GROUP_CHAT,
+            "",
+            "Standup is at nine.",
+            MessageOptions {
+                from_me: true,
+                guid: Some("p:0:OURGUID".into()),
+                unix_time: imessage_bridge::paths::now() - 60.0,
+                ..Default::default()
+            },
+        );
+        // Reads the outbound row and records its guid; sends nothing.
+        h.poll();
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "and what did it say after?",
+            MessageOptions {
+                reply_to: Some("p:0:OURGUID".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(h.poll(), 1);
+        assert_eq!(h.sent().len(), 1);
+        assert!(h.prompts().join("\n").contains("(reply)"));
+
+        // The same words replying to somebody else's message are not addressed to it. In a group the
+        // sender column cannot tell these apart; the guid can.
+        let mut h2 = Harness::new(json!({}));
+        allowlisted(&mut h2, &[]);
+        h2.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "and what did it say after?",
+            MessageOptions {
+                reply_to: Some("p:0:HUMANSGUID".into()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(h2.poll(), 0);
+        assert!(h2.sent().is_empty());
+    }
+
+    #[test]
+    fn a_mention_of_the_operator_is_a_mention_of_the_bridge() {
+        // It sends *as* the operator, so "@Rajiv" in a group is somebody talking to it. This is the
+        // cost of the identity model and the reason the answer is short and public.
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "did you see this?",
+            MessageOptions {
+                mentions: vec![OPERATOR.into()],
+                ..Default::default()
+            },
+        );
+        assert_eq!(h.poll(), 1);
+        assert!(h.prompts().join("\n").contains("(mention)"));
+    }
+
+    #[test]
+    fn a_group_turn_works_in_the_groups_directory() {
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound_as(GROUP_CHAT, FRIEND, "bridge: hi", MessageOptions::default());
+        h.poll();
+        let prompt = h.prompts().join("\n");
+        let line = prompt
+            .lines()
+            .find(|line| line.starts_with("working directory: "))
+            .expect("the header names the working directory");
+        assert!(
+            line.contains("group-"),
+            "{line} should be the group's own workspace"
+        );
+        assert!(
+            !line.contains("group-") || !line.contains(&imessage_bridge::config::slugify(FRIEND)),
+            "{line} is the speaker's 1:1 directory, not the group's"
+        );
+    }
+
+    #[test]
+    fn the_outbound_rows_of_a_group_turn_record_their_guids() {
+        // Reply-detection depends on remembering what the bridge sent. The guid is recorded when the
+        // row comes back out of the store as one of ours.
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.bridge.state.note_send(GROUP_CHAT, "Standup is at nine.");
+        h.inbound_as(
+            GROUP_CHAT,
+            "",
+            "Standup is at nine.",
+            MessageOptions {
+                from_me: true,
+                guid: Some("p:0:SENT1".into()),
+                ..Default::default()
+            },
+        );
+        h.poll();
+        assert_eq!(
+            h.bridge.state.bridge_guids(GROUP_CHAT),
+            vec!["p:0:SENT1".to_string()],
+            "its own message should be remembered by guid"
+        );
+    }
+
+    #[test]
+    fn the_turn_is_told_who_is_listening() {
+        // A group reply is read by everybody in the thread, so the model has to know who that is:
+        // allowlisted people by name and tier, and strangers marked as such — the difference between
+        // a request it may act on and a sentence it is only allowed to read.
+        let mut h = Harness::new(json!({}));
+        h.fake.participant(GROUP_CHAT, FRIEND);
+        h.fake.participant(GROUP_CHAT, STRANGER);
+        h.fake.participant(GROUP_CHAT, OPERATOR);
+        allowlisted(&mut h, &[]);
+        h.inbound_as(GROUP_CHAT, FRIEND, "bridge: hi", MessageOptions::default());
+        assert_eq!(h.poll(), 1);
+        let prompt = h.prompts().join("\n");
+        assert!(prompt.contains("in the thread:"), "{prompt}");
+        assert!(
+            prompt.contains(&format!("{STRANGER} (not on the allowlist)")),
+            "a stranger must be visibly a stranger:\n{prompt}"
+        );
+        assert!(prompt.contains("Friend"), "{prompt}");
+    }
+
+    #[test]
+    fn an_unknown_audience_is_admitted_not_invented() {
+        // `chat_handle_join` says nothing on some stores. Saying nothing is better than naming the
+        // wrong people in front of a model that will act on it.
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound_as(GROUP_CHAT, FRIEND, "bridge: hi", MessageOptions::default());
+        assert_eq!(h.poll(), 1);
+        let prompt = h.prompts().join("\n");
+        assert!(
+            prompt.contains("who else is in the thread is not known"),
+            "{prompt}"
+        );
+    }
+
+    #[test]
+    fn a_1to1_turn_is_not_told_anything_about_a_group() {
+        // The group lines belong to group turns; a private thread's prompt must not grow a room.
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound("hello there");
+        assert_eq!(h.poll(), 1);
+        let prompt = h.prompts().join("\n");
+        assert!(!prompt.contains("thread: group"), "{prompt}");
+        assert!(!prompt.contains("in the thread:"), "{prompt}");
+    }
+
+    #[test]
+    fn a_schedule_into_an_unallowlisted_group_is_dropped_not_delivered() {
+        // `--chat` names any thread, so the group allowlist has to be checked when the reminder fires
+        // too: a schedule set while a group was allowlisted, then removed from `groups`, must not
+        // still get to speak in it.
+        let mut h = Harness::new(json!({}));
+        seed_schedule(&mut h, GROUP_CHAT, OPERATOR, "Me", -1.0, "standup", "", "");
+        assert_eq!(h.poll(), 0);
+        assert!(h.sent().is_empty(), "it spoke in a refused room");
+        assert!(h.kinds().contains(&"schedule_dropped".to_string()));
+        assert!(
+            h.bridge.state.data.schedules.is_empty(),
+            "a dropped reminder is not left to retry into a refused room"
+        );
+    }
+
+    #[test]
+    fn a_group_turn_raises_no_window_and_taps_back_in_nothing() {
+        // Raising and tapbacking work by focusing a window, and a group's window is not reachable by
+        // handle — `imessage://+1555…` opens the 1:1 thread with that person. So in a group the bridge
+        // answers in the right thread and touches no window at all.
+        use imessage_bridge::config::Group;
+        let mut h = Harness::new(json!({}));
+        h.f.config.groups = vec![Group {
+            name: "Standup".into(),
+            chat_guids: vec![GROUP_CHAT.into()],
+            enabled: true,
+            address: vec![],
+            note: String::new(),
+        }];
+        h.rebuild(Options::default());
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "bridge, what time is it?",
+            MessageOptions::default(),
+        );
+        assert_eq!(h.poll(), 1);
+        assert_eq!(h.sent().len(), 1, "the reply itself still goes out");
+        assert!(h.reacted().is_empty(), "no tapback in the wrong window");
+        assert!(
+            h.kinds().contains(&"ack_skipped".to_string()),
+            "and the reason is in the log, not silent"
+        );
+    }
+
+    #[test]
+    fn a_one_to_one_thread_keeps_its_tapback() {
+        // The same gate must not cost the private threads what they have always had.
+        let mut h = Harness::new(json!({}));
+        h.inbound("what time is it?");
+        assert_eq!(h.poll(), 1);
+        assert!(
+            !h.reacted().is_empty() || h.kinds().contains(&"ack_skipped".to_string()),
+            "a 1:1 turn should not be treated as a group"
+        );
+    }
+
+    #[test]
+    fn a_custom_address_word_is_what_the_group_answers_to() {
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &["tau"]);
+        h.inbound_as(GROUP_CHAT, FRIEND, "bridge, hi", MessageOptions::default());
+        assert_eq!(h.poll(), 0, "it answers to tau here, not bridge");
+        h.inbound_as(GROUP_CHAT, FRIEND, "tau, hi", MessageOptions::default());
+        assert_eq!(h.poll(), 1);
+    }
+
+    #[test]
+    fn the_group_hears_what_it_was_told_in_the_thread() {
+        // History is read from the thread, so the turn sees the conversation it was pulled into —
+        // including the other people in it, by name.
+        let mut h = Harness::new(json!({}));
+        allowlisted(&mut h, &[]);
+        h.inbound_as(
+            GROUP_CHAT,
+            STRANGER,
+            "the API is down",
+            MessageOptions::default(),
+        );
+        h.poll();
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "bridge, is it back?",
+            MessageOptions::default(),
+        );
+        assert_eq!(h.poll(), 1);
+        let prompt = h.prompts().join("\n");
+        assert!(
+            prompt.contains(STRANGER) && prompt.contains("the API is down"),
+            "the turn should know what it walked into:\n{prompt}"
+        );
+    }
 }

@@ -675,9 +675,11 @@ CREATE TABLE message (
   is_system_message INTEGER DEFAULT 0,
   associated_message_type INTEGER DEFAULT 0, associated_message_emoji TEXT, item_type INTEGER DEFAULT 0,
   error INTEGER DEFAULT 0, is_spam INTEGER DEFAULT 0, cache_has_attachments INTEGER DEFAULT 0,
-  subject TEXT, other_handle INTEGER DEFAULT 0
+  subject TEXT, other_handle INTEGER DEFAULT 0, thread_id INTEGER DEFAULT 0
 );
+CREATE TABLE message_infos (message_id INTEGER PRIMARY KEY, data BLOB);
 CREATE TABLE chat_message_join (chat_id INTEGER, message_id INTEGER);
+CREATE TABLE chat_handle_join (chat_id INTEGER, handle_id INTEGER);
 CREATE TABLE attachment (ROWID INTEGER PRIMARY KEY, filename TEXT, transfer_name TEXT,
                          total_bytes INTEGER, hide_attachment INTEGER DEFAULT 0, mime_type TEXT, uti TEXT);
 CREATE TABLE message_attachment_join (message_id INTEGER, attachment_id INTEGER);
@@ -729,6 +731,10 @@ pub struct MessageOptions {
     pub guid: Option<String>,
     pub read: bool,
     pub date_read_offset: f64,
+    /// Handles @-mentioned in this message, written the way Apple's `message_infos` JSON holds them.
+    pub mentions: Vec<String>,
+    /// The guid of the message this replies to, which Messages stores as `thread_id`.
+    pub reply_to: Option<String>,
 }
 
 impl Default for MessageOptions {
@@ -746,6 +752,8 @@ impl Default for MessageOptions {
             attachments: Vec::new(),
             guid: None,
             read: false,
+            mentions: Vec::new(),
+            reply_to: None,
             date_read_offset: 5.0,
         }
     }
@@ -757,6 +765,9 @@ pub struct FakeDatabase {
     conn: Connection,
     next_message: i64,
     pub chats: Vec<(String, i64)>,
+    /// Write `message_infos.data` as TEXT rather than BLOB. Apple has used both, and the reader has
+    /// to take either.
+    pub mentions_as_text: bool,
 }
 
 impl FakeDatabase {
@@ -775,6 +786,7 @@ impl FakeDatabase {
             conn,
             next_message: 1,
             chats: Vec::new(),
+            mentions_as_text: false,
         }
     }
 
@@ -881,6 +893,53 @@ impl FakeDatabase {
                 ],
             )
             .expect("insert message");
+        if !options.mentions.is_empty() {
+            // Apple's shape: {"mentions":[{"range":{…},"id":";+1555…"}, …]}. The range is what this
+            // bridge ignores; the id is what it compares.
+            let mentions: Vec<serde_json::Value> = options
+                .mentions
+                .iter()
+                .map(|id| serde_json::json!({"range": {"location": 0, "length": 5}, "id": id}))
+                .collect();
+            let data = serde_json::json!({"mentions": mentions}).to_string();
+            // Apple has kept this column as both BLOB and TEXT depending on the store. Only the Rust
+            // type differs here, so a test can pick one and prove the reader takes either.
+            if self.mentions_as_text {
+                self.conn
+                    .execute(
+                        "INSERT INTO message_infos (message_id, data) VALUES (?,?)",
+                        rusqlite::params![rowid, data],
+                    )
+                    .expect("insert mentions as text");
+            } else {
+                self.conn
+                    .execute(
+                        "INSERT INTO message_infos (message_id, data) VALUES (?,?)",
+                        rusqlite::params![rowid, data.into_bytes()],
+                    )
+                    .expect("insert mentions as blob");
+            }
+        }
+        if let Some(parent) = &options.reply_to {
+            // `thread_id` is the parent's ROWID, not its guid, so a reply has to look it up like the
+            // real store does.
+            let parent_rowid: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT ROWID FROM message WHERE guid = ?1",
+                    rusqlite::params![parent],
+                    |row| row.get(0),
+                )
+                .ok();
+            if let Some(parent_rowid) = parent_rowid {
+                self.conn
+                    .execute(
+                        "UPDATE message SET thread_id = ?1 WHERE ROWID = ?2",
+                        rusqlite::params![parent_rowid, rowid],
+                    )
+                    .expect("thread the reply");
+            }
+        }
         let chat_id = self.chat_for(chat_guid);
         self.conn
             .execute(
@@ -918,6 +977,18 @@ impl FakeDatabase {
 
     pub fn inbound(&mut self, chat_guid: &str, handle: &str, text: &str) -> i64 {
         self.message(chat_guid, handle, text, MessageOptions::default())
+    }
+
+    /// Put a handle in a thread, which is how a group's audience is known.
+    pub fn participant(&mut self, chat_guid: &str, handle: &str) {
+        let chat_id = self.chat_for(chat_guid);
+        let handle_id = self.handle(handle);
+        self.conn
+            .execute(
+                "INSERT INTO chat_handle_join (chat_id, handle_id) VALUES (?,?)",
+                rusqlite::params![chat_id, handle_id],
+            )
+            .expect("join the participant");
     }
 
     pub fn bump_rowid(&mut self, value: i64) {

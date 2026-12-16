@@ -153,6 +153,21 @@ pub struct SendNote {
     pub text: String,
 }
 
+/// A message the *bridge* sent, remembered by guid.
+///
+/// In a group, "reply to the bridge" is the third way to address it, and the only way to know a reply
+/// is aimed at the bridge rather than at another person is to recognise the guid of the message being
+/// replied to. Text matching cannot do this job: the operator's own messages carry the same sender
+/// identity as the bridge's, so the guid is the whole difference between "replying to you" and
+/// "replying to your human".
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutboundGuid {
+    pub chat: String,
+    pub guid: String,
+    pub at: f64,
+}
+
 /// What goes in state.json. Anything the bridge does not know about is kept in `extra` and
 /// written back unchanged, so a newer daemon's fields survive a run by an older binary.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -162,6 +177,7 @@ pub struct StateData {
     pub threads: Map<String, Value>,
     pub notices: Map<String, Value>,
     pub sends: Vec<SendNote>,
+    pub outbound_guids: Vec<OutboundGuid>,
     pub reply_times: Map<String, Value>,
     pub retry: Vec<RetryItem>,
     pub stats: Map<String, Value>,
@@ -201,6 +217,7 @@ pub struct State {
     pub data: StateData,
 }
 
+const CAP_OUTBOUND: usize = 400;
 const CAP_SENDS: usize = 80;
 const CAP_REPLY_TIMES: usize = 64;
 const CAP_RETRY: usize = 20;
@@ -477,6 +494,38 @@ impl State {
             .sends
             .iter()
             .any(|note| note.chat == chat_guid && at - note.at <= window && note.at <= at + window)
+    }
+
+    /// Remember that the bridge itself sent this message, for reply-detection in groups.
+    pub fn note_bridge_guid(&mut self, chat_guid: &str, guid: &str, at: f64) {
+        if guid.is_empty() {
+            return;
+        }
+        if self
+            .data
+            .outbound_guids
+            .iter()
+            .any(|known| known.guid == guid && known.chat == chat_guid)
+        {
+            return;
+        }
+        self.data.outbound_guids.push(OutboundGuid {
+            chat: chat_guid.to_string(),
+            guid: guid.to_string(),
+            at,
+        });
+        let excess = self.data.outbound_guids.len().saturating_sub(CAP_OUTBOUND);
+        self.data.outbound_guids.drain(0..excess);
+    }
+
+    /// The guids the bridge sent in this thread, newest last.
+    pub fn bridge_guids(&self, chat_guid: &str) -> Vec<String> {
+        self.data
+            .outbound_guids
+            .iter()
+            .filter(|known| known.chat == chat_guid)
+            .map(|known| known.guid.clone())
+            .collect()
     }
 
     pub fn is_our_send(&self, chat_guid: &str, text: &str, at: f64, window: f64) -> bool {

@@ -89,6 +89,9 @@ pub enum Command {
         limit: usize,
         #[arg(long = "days", default_value_t = 30)]
         days: i64,
+        /// List group threads instead of 1:1 ones, with the guid to put in `groups[].chat_guids`.
+        #[arg(long = "groups")]
+        groups: bool,
     },
     /// Watermark, stats and thread state.
     Status {
@@ -349,7 +352,11 @@ fn dispatch(config: Config, command: Command, harness: &dyn Harness) -> Result<i
         Command::Once(flags) => cmd_once(config, flags),
         Command::DryRun { flags, replay } => cmd_dry_run(config, flags, replay),
         Command::Doctor { deep, permissions } => cmd_doctor(config, deep, permissions),
-        Command::Chats { limit, days } => cmd_chats(config, limit, days),
+        Command::Chats {
+            limit,
+            days,
+            groups,
+        } => cmd_chats(config, limit, days, groups),
         Command::Status { json } => cmd_status(config, json),
         Command::Logs { lines, grep } => cmd_logs(config, lines, grep),
         Command::Ask {
@@ -484,21 +491,39 @@ fn cmd_doctor(config: Config, deep: bool, permissions: bool) -> Result<i32, Erro
     Ok(if doctor::all_passed(&checks) { 0 } else { 1 })
 }
 
-fn cmd_chats(config: Config, limit: usize, days: i64) -> Result<i32, Error> {
+fn cmd_chats(config: Config, limit: usize, days: i64, groups_only: bool) -> Result<i32, Error> {
     let store = ChatStore::open(&config.db_path)?;
-    let rows = store.chats(limit, days);
+    let rows = store.chats(limit, days, groups_only);
     drop(store);
     if rows.is_empty() {
-        println!("(no recent 1:1 threads)");
+        println!(
+            "(no recent {} threads)",
+            if groups_only { "group" } else { "1:1" }
+        );
         return Ok(0);
     }
     println!(
         "{:<22} {:<18} {:<17} chat guid",
         "identifier", "name", "last"
     );
+    let known = config.group_chats();
     for row in rows {
+        let marked = if groups_only {
+            // Mark the threads the config already allows, so `bridge chats --groups` doubles as the
+            // "did I add the right guid" check.
+            let allowed = known
+                .iter()
+                .any(|guid| crate::config::same_chat_guid(guid, &row.guid));
+            if allowed {
+                " ✔".to_string()
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        };
         println!(
-            "{:<22} {:<18} {:<17} {}",
+            "{:<22} {:<18} {:<17} {}{}",
             clip(&row.identifier, 22),
             clip(
                 &if row.name.is_empty() {
@@ -509,10 +534,18 @@ fn cmd_chats(config: Config, limit: usize, days: i64) -> Result<i32, Error> {
                 18
             ),
             row.last,
-            row.guid
+            row.guid,
+            marked
         );
     }
-    println!("\nPut an identifier in config.json contacts[].handles to allowlist that thread.");
+    if groups_only {
+        println!(
+            "\nAdd a guid to config.json `groups[].chat_guids` (with a `name`) to let the bridge speak \
+             in that thread. It answers only when addressed there, by name, @-mention or reply."
+        );
+    } else {
+        println!("\nPut an identifier in config.json contacts[].handles to allowlist that thread.");
+    }
     Ok(0)
 }
 
@@ -1042,20 +1075,36 @@ fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> 
                 .cloned()
         })
     } else if !chat.trim().is_empty() {
-        config
-            .contacts
-            .iter()
-            .find(|entry| entry.matches_chat(chat.trim()))
-            .cloned()
+        // A group has no tier and no correspondent of its own: a reminder set into one is the
+        // operator's reminder, posted in a room. The thread still has to be in `groups`, which is
+        // checked again when it fires.
+        if config.group_for(chat.trim()).is_some() {
+            config.operator_contact().cloned()
+        } else {
+            config
+                .contacts
+                .iter()
+                .find(|entry| entry.matches_chat(chat.trim()))
+                .cloned()
+        }
     } else {
         // Nothing named: the operator's own thread, which is what "remind me" means.
         config.operator_contact().cloned()
     };
     let Some(contact) = chosen else {
         if named {
+            let hint = if chat.contains(";+;") {
+                // A group guid that is not in `groups`: the ordinary "not on the allowlist" text
+                // would send somebody looking at `contacts` for a thread that lives in `groups`.
+                "`bridge chats --groups` lists them, and `groups` in config.json allows one"
+                    .to_string()
+            } else {
+                "`bridge chats` lists the threads Messages knows, and `bridge contacts` shows the \
+                 allowlist"
+                    .to_string()
+            };
             eprintln!(
-                "{} is not on the allowlist, so nothing will be sent to it. `bridge chats` lists \
-                 the threads Messages knows, and `bridge contacts` shows the allowlist.",
+                "{} is not on the allowlist, so nothing will be sent to it. {hint}.",
                 if contact.trim().is_empty() {
                     format!("chat {chat:?}")
                 } else {
@@ -1084,11 +1133,17 @@ fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> 
         chat.clone()
     };
     let handle = contact.handles.first().cloned().unwrap_or_default();
+    // Name the room in the listing. A reminder set into a group is authored by the operator, so
+    // `contact` alone would say "Me" for something everybody in Standup is about to read.
+    let label = match config.group_for(&guid) {
+        Some(group) => format!("{} (group)", group.name),
+        None => contact.name.clone(),
+    };
     let entry = schedule::Entry {
         id: schedule::entry_id(&guid, at, &words),
         chat: guid.clone(),
         handle: handle.clone(),
-        contact: contact.name.clone(),
+        contact: label,
         at,
         text: if ask { String::new() } else { words.clone() },
         prompt: if ask { words.clone() } else { String::new() },
@@ -1099,7 +1154,8 @@ fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> 
     let mut state = state::State::open(&state_path(&config, false), false);
     if state.data.schedules.len() >= config.schedule_max_active {
         eprintln!(
-            "{} scheduled sends are already pending (the cap is task.max_scheduled = {}).              Cancel one with `bridge unschedule <id>`.",
+            "{} scheduled sends are already pending (the cap is task.max_scheduled = {}). Cancel one \
+             with `bridge unschedule <id>`.",
             state.data.schedules.len(),
             config.schedule_max_active
         );
@@ -1188,16 +1244,16 @@ fn cmd_schedules(config: Config, json: bool) -> Result<i32, Error> {
         return Ok(0);
     }
     println!(
-        "{:<8} {:<18} {:>10} {:<14} what",
+        "{:<8} {:<18} {:>10} {:<16} what",
         "id", "when", "in", "contact"
     );
     for row in &rows {
         println!(
-            "{:<8} {:<18} {:>10} {:<14} {}",
+            "{:<8} {:<18} {:>10} {:<16} {}",
             row.id,
             schedule::clock(row.at),
             schedule::describe(row.at, now),
-            clip(&row.contact, 14),
+            clip(&row.contact, 16),
             clip(
                 &if row.is_ask() {
                     format!("ask: {}", row.prompt)
@@ -1654,7 +1710,7 @@ fn split_target(config: &Config, target: &str, chat: &str) -> Result<(String, St
     let mut guid = String::new();
     let digits = last_digits(target, 10);
     if let Ok(store) = ChatStore::open(&config.db_path) {
-        for row in store.chats(300, 365 * 20) {
+        for row in store.chats(300, 365 * 20, false) {
             if !digits.is_empty() && last_digits(&row.guid, 10) == digits {
                 guid = row.guid;
                 break;

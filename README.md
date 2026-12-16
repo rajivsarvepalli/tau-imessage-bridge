@@ -394,6 +394,55 @@ it in the session would mix a throwaway classification into the real history. An
 answers that is not clearly one of the six is treated as no answer, and the regex read is used
 instead — a hedged reaction is worse than a fallback.
 
+## Groups
+
+The bridge ignores group threads by default, and answers in one only when it has been allowlisted
+*and* somebody has spoken to it:
+
+```json
+"groups": [
+  {"name": "Standup", "chat_guids": ["iMessage;+;chat123456789012345678"], "address": ["bridge"]}
+]
+```
+
+```sh
+bridge chats --groups     # the guids, with a ✔ on the ones already allowlisted
+```
+
+Three things count as being spoken to: the message opens with one of the group's `address` words
+(`bridge, what time is standup?`), it @-mentions the identity the bridge sends as — the operator's own
+number, because that is the account it speaks from — or it is a reply to a message the bridge itself
+sent in that thread. Everything else in the group is other people talking: it stays out of it, and the
+messages still appear in the history of the turn that does get addressed, so it knows what it walked
+into. It does not volunteer, summarise, or comment on a conversation it was not asked about.
+
+**The sender decides what it may do.** An allowlisted member asking in a group gets that member's own
+tier and capability ceiling, exactly as in a 1:1 thread: a `limited` colleague gets an answer and no
+tools, the operator gets the operator's. A message from somebody not on the allowlist is never an
+instruction, however it is phrased, and it does not summon the bridge at all.
+
+**The thread decides where it works.** A group turn runs in a directory of its own, keyed by the chat
+guid rather than by the speaker, so a group has one assistant with one memory instead of a private
+session continued under whoever happened to type first — and a group cannot read or overwrite a
+person's 1:1 workspace by mentioning it.
+
+One thing is withheld there on purpose: **no tapbacks and no typing indicator in a group**. Both work
+by focusing a window, and a group's window is not reachable by handle — `imessage://+1555…` opens the
+1:1 conversation with that person. Reacting in the wrong thread, in front of colleagues, is a worse
+failure than not reacting, so the bridge answers the group and touches no window at all. The reply
+itself is addressed by chat id and lands in the right thread. `bridge logs` says `ack_skipped` once an
+hour per group so the silence is explainable, and `mark as read` is skipped for the same reason.
+
+Two consequences worth knowing before you allowlist a thread. An @-mention of the operator *is* an
+@-mention of the bridge: in a group, `@Rajiv` reaches both the person and the thing that answers as
+them, which is why replies there are short and why `pause` exists. And every reply is public: it is
+written as something said out loud in that room, and it is subject to the same hourly budget, the same
+brevity pass and the same file rules as anywhere else.
+
+A thread that is not in `groups` is logged once an hour, not once a message — group traffic would
+otherwise push everything else out of the log. `bridge doctor` checks that every configured guid names a
+thread that actually exists, because a mistyped guid is otherwise only visible as silence.
+
 ## Scheduling
 
 The bridge can start a conversation, not only finish one:
@@ -447,6 +496,7 @@ bridge ask "<text>" [--contact C] [--fresh] [--show-prompt]
 bridge send <chat-or-handle> <text…> [--file path]
 bridge schedule <when> <words…> [--ask] [--contact C] [--every daily]
 bridge schedules | unschedule <id|all>
+bridge chats --groups              # group threads and their guids
 bridge workspace [--prune N [--yes]]  thread directories: sizes, ages, clearing the stale ones
 bridge react <chat> <tapback> [--match text] [--list]
 bridge pause|resume [--chat C] [--seconds N]
@@ -489,7 +539,7 @@ let bridge = Bridge::with_wiring(
 
 `send::Delivery` covers outbound text, tapbacks, the typing pulse and the Automation check, so a
 test — or a different transport — can record instead of sending. `agent::Harness` covers the model
-call. The suite is built entirely on those two: 427 tests, no Messages, no model, no network, and an
+call. The suite is built entirely on those two: 567 tests, no Messages, no model, no network, and an
 `IBRIDGE_TEST_GUARD` that makes any accidental spawn fail in milliseconds instead of an hour later.
 
 ## Updating
@@ -541,7 +591,7 @@ src/            config, db, state, agent, react, send, media, schedule, workspac
 native/         ibreact.swift (tapbacks via Accessibility), ibridge_main.swift (bundle launcher)
 applescript/    send.applescript, attach.applescript, open.applescript
 rules/          operator.example.md — the system prompt, written by you
-tests/          427 tests: fakes for chat.db, the harness and Messages
+tests/          567 tests: fakes for chat.db, the harness and Messages
 scripts/        install.sh, uninstall.sh, build-react.sh, test.sh
 ```
 

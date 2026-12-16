@@ -701,3 +701,42 @@ fn unschedule_all_clears_the_queue() {
     assert!(out.stdout.contains("2 of 2 removed"), "{}", out.stdout);
     assert!(schedules_of(&f).is_empty());
 }
+
+// -- scheduling into a group -------------------------------------------------
+
+const GROUP_GUID: &str = "iMessage;+;chat9876543210";
+
+#[test]
+fn an_allowlisted_group_may_be_reminded() {
+    // A group has no tier of its own, so the reminder is authored by the operator and posted in the
+    // room. It is allowed only because the room is in `groups`.
+    let f = fixture(json!({"groups": [{"name": "Standup", "chat_guids": [GROUP_GUID]}]}));
+    let out = bridge(
+        &f.path,
+        &[
+            "schedule", "20m", "standup", "in", "20", "--chat", GROUP_GUID,
+        ],
+    );
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let rows = schedules_of(&f);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["chat"], GROUP_GUID, "{}", rows[0]);
+}
+
+#[test]
+fn a_group_that_is_not_allowlisted_cannot_be_scheduled_into() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["schedule", "20m", "x", "--chat", GROUP_GUID]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(
+        out.stderr.contains("not on the allowlist"),
+        "{}",
+        out.stderr
+    );
+    assert!(
+        out.stderr.contains("bridge chats --groups"),
+        "a group guid sends the operator to `groups`, not to `contacts`: {}",
+        out.stderr
+    );
+    assert!(schedules_of(&f).is_empty());
+}
