@@ -64,6 +64,8 @@
     "split_token": "\n---\n",
     "max_bubbles": 2,
     "soft_max_chars": 220,
+    "compress": true,
+    "compress_timeout_seconds": 20.0,
     "failure_text": "Something went wrong on my end. Try again in a minute.",
     "typing_placeholder": "",
     "typing_indicator": true,
