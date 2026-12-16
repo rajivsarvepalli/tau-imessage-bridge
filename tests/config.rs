@@ -342,3 +342,161 @@ fn the_rewrite_pass_is_on_by_default_and_can_be_switched_off() {
     assert!(!off.config.compress_reply);
     assert_eq!(off.config.compress_timeout, 45.0);
 }
+
+// -- capability ceilings --------------------------------------------------
+
+#[test]
+fn a_limited_contact_gets_a_ceiling_it_never_asked_for() {
+    // "limited" has meant "answers and nothing that touches the machine" since the first version.
+    // It now says so in the argv, which is the only thing the harness reads.
+    let f = fixture(json!({"contacts": [
+        {"name": "Lee", "handles": ["+15550000111"], "tier": "limited"}
+    ]}));
+    let contact = f
+        .config
+        .contact_for("+15550000111", "")
+        .expect("allowlisted");
+    assert_eq!(
+        f.config.tools_for(contact),
+        Some(vec!["read".to_string(), "search".to_string()])
+    );
+}
+
+#[test]
+fn operator_and_trusted_have_no_ceiling_by_default() {
+    let f = fixture(json!({}));
+    for handle in [OPERATOR, FRIEND] {
+        let contact = f.config.contact_for(handle, "").expect("allowlisted");
+        assert_eq!(f.config.tools_for(contact), None, "{handle}");
+    }
+}
+
+#[test]
+fn a_contacts_own_tools_beat_the_tier_default() {
+    let f = fixture(json!({"contacts": [
+        {"name": "Lee", "handles": ["+15550000111"], "tier": "limited", "tools": ["read"]},
+        {"name": "Dana", "handles": ["+15550000112"], "tier": "trusted", "tools": ["read", "bash"]}
+    ]}));
+    let lee = f.config.contact_for("+15550000111", "").expect("lee");
+    assert_eq!(f.config.tools_for(lee), Some(vec!["read".to_string()]));
+    let dana = f.config.contact_for("+15550000112", "").expect("dana");
+    assert_eq!(
+        f.config.tools_for(dana),
+        Some(vec!["read".to_string(), "bash".to_string()])
+    );
+}
+
+#[test]
+fn a_tier_ceiling_can_be_configured_and_nulled() {
+    let f = fixture(json!({
+        "agent": {"tier_tools": {"limited": ["read"], "trusted": null, "operator": null}},
+        "contacts": [
+            {"name": "Lee", "handles": ["+15550000111"], "tier": "limited"},
+            {"name": "Dana", "handles": ["+15550000112"], "tier": "trusted"}
+        ]
+    }));
+    let lee = f.config.contact_for("+15550000111", "").expect("lee");
+    assert_eq!(f.config.tools_for(lee), Some(vec!["read".to_string()]));
+    let dana = f.config.contact_for("+15550000112", "").expect("dana");
+    assert_eq!(f.config.tools_for(dana), None, "null means no ceiling");
+}
+
+#[test]
+fn a_bad_tier_tools_entry_is_a_config_error() {
+    for bad in [
+        json!({"nope": ["read"]}),
+        json!({"limited": []}),
+        json!({"limited": "read"}),
+        json!({"limited": [1, 2]}),
+    ] {
+        let f = support::TempDir::new("tier-tools");
+        let path = f.join("config.json");
+        let mut payload = support::payload(&f, "/tmp/chat.db");
+        support::merge(&mut payload, json!({"agent": {"tier_tools": bad}}));
+        std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+        let error = Config::load(Some(&path.to_string_lossy())).expect_err("must refuse");
+        assert!(error.to_string().contains("tier_tools"), "{bad}: {error}");
+    }
+}
+
+// -- workspaces -----------------------------------------------------------
+
+#[test]
+fn two_handles_that_look_alike_get_two_workspaces() {
+    // `john.doe@` and `john-doe@` are two people to Messages and one directory name to `slugify`.
+    // Left alone they would share a Tau session — one person's questions answered out of the other's
+    // conversation, and one person's downloads in the other's workspace.
+    let f = fixture(json!({"contacts": [
+        {"name": "John Dot", "handles": ["john.doe@example.com"], "tier": "trusted"},
+        {"name": "John Dash", "handles": ["john-doe@example.com"], "tier": "trusted"}
+    ]}));
+    let dot = f
+        .config
+        .contact_for("john.doe@example.com", "")
+        .expect("dot");
+    let dash = f
+        .config
+        .contact_for("john-doe@example.com", "")
+        .expect("dash");
+    let first = f.config.workspace_key(dot);
+    let second = f.config.workspace_key(dash);
+    assert_ne!(first, second, "{first} == {second}");
+    assert!(first.starts_with("john-doe-example-com-"), "{first}");
+    assert!(second.starts_with("john-doe-example-com-"), "{second}");
+    // Stable across loads, because the name doubles as the session key.
+    assert_eq!(f.config.workspace_key(dot), first);
+}
+
+#[test]
+fn two_entries_for_the_same_person_are_not_treated_as_a_clash() {
+    // Same digits written two ways is one correspondent, and they should get one workspace and one
+    // session no matter which row matched.
+    let f = fixture(json!({"contacts": [
+        {"name": "Ana", "handles": ["+1 (555) 123-4567", "15551234567"], "tier": "trusted"}
+    ]}));
+    let contact = f.config.contact_for("15551234567", "").expect("ana");
+    assert_eq!(f.config.workspace_key(contact), contact.slug());
+}
+
+#[test]
+fn a_unique_contact_keeps_the_plain_slug() {
+    // Renaming a workspace is a lost session, so the hash only appears when there is a clash.
+    let f = fixture(json!({}));
+    let friend = f.config.contact_for(FRIEND, "").expect("friend");
+    assert_eq!(f.config.workspace_key(friend), friend.slug());
+    assert_eq!(f.config.workspace_key(friend), "15551234567");
+}
+
+#[test]
+fn renaming_a_contact_leaves_its_workspace_where_it_was() {
+    let f = fixture(json!({"contacts": [
+        {"name": "Someone", "handles": ["+15557770000"], "tier": "trusted"}
+    ]}));
+    let before = {
+        let contact = f.config.contact_for("+15557770000", "").expect("listed");
+        f.config.workspace_key(contact)
+    };
+    let renamed = reload_with(
+        &f.path,
+        json!({"contacts": [
+            {"name": "Someone Else", "handles": ["+15557770000"], "tier": "trusted"}
+        ]}),
+    );
+    let contact = renamed
+        .contact_for("+15557770000", "")
+        .expect("still listed");
+    assert_eq!(renamed.workspace_key(contact), before);
+}
+
+#[test]
+fn the_work_root_must_be_a_directory_of_its_own() {
+    for root in ["/", "~"] {
+        let f = support::TempDir::new("work-root");
+        let path = f.join("config.json");
+        let mut payload = support::payload(&f, "/tmp/chat.db");
+        support::merge(&mut payload, json!({"agent": {"work_root": root}}));
+        std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+        let error = Config::load(Some(&path.to_string_lossy())).expect_err("must refuse");
+        assert!(error.to_string().contains("work_root"), "{root}: {error}");
+    }
+}

@@ -12,6 +12,7 @@
 //! - [`agent`] — the harness contract: what we send, what we turn the answer into.
 //! - [`react`] — which tapback fits a message.
 //! - [`send`] — outbound text and tapbacks, through Messages.
+//! - [`workspace`] — the per-thread working directories under `agent.work_root`.
 //! - [`daemon::Bridge`] — the poll loop that ties it together.
 //!
 //! Everything operator-specific lives in `config.json` and the rules file, so the crate
@@ -33,6 +34,7 @@ pub mod probe;
 pub mod react;
 pub mod send;
 pub mod state;
+pub mod workspace;
 
 pub use config::{Config, ConfigError, Contact};
 pub use daemon::Bridge;

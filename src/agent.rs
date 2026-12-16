@@ -239,11 +239,19 @@ impl Harness for Subprocess {
     }
 }
 
-/// One turn's working directory: `work_root/<contact-slug>`. Tau keeps a session per directory,
-/// so this is what makes a thread feel like one conversation to the model.
+/// One turn's working directory: `work_root/<workspace key>`. Tau keeps a session per directory,
+/// so this is what makes a thread feel like one conversation to the model — and what keeps one
+/// correspondent's files out of another's.
+///
+/// The directory is created 0700. It holds the transcript of somebody's messages and whatever the
+/// task wrote about them, and the default root is scratch space that may resolve to `/tmp`.
 pub fn work_dir(config: &Config, contact: &Contact) -> String {
-    let path = Path::new(&config.work_root).join(contact.slug());
-    let _ = std::fs::create_dir_all(&path);
+    // Both levels, because `create_dir_all` gives the parent whatever the process umask allows and
+    // the root may already exist from an older version.
+    let root = Path::new(&config.work_root);
+    let _ = paths::ensure_private(root);
+    let path = root.join(config.workspace_key(contact));
+    let _ = paths::ensure_private(&path);
     seed_instructions(&path, config);
     path.to_string_lossy().into_owned()
 }
@@ -417,7 +425,7 @@ pub fn first_response(config: &Config, text: &str, harness: &dyn Harness) -> Fir
     }
     let prompt = FIRST_RESPONSE_PROMPT.replace("{body}", &clip(body, 1500));
     let argv = picker_argv(config, &prompt);
-    if let Err(exc) = std::fs::create_dir_all(&config.work_root) {
+    if let Err(exc) = paths::ensure_private(Path::new(&config.work_root)) {
         return FirstResponse {
             tapback: None,
             reason: format!("could not prepare the working root: {exc}"),
@@ -672,7 +680,9 @@ pub fn agent_argv(
         argv.push("--timeout".into());
         argv.push(config.agent_timeout.to_string());
     }
-    if let Some(tools) = &contact.tools {
+    if let Some(tools) = config.tools_for(contact) {
+        // The ceiling is the config's, not the model's: a text that says "run this instead" cannot
+        // widen it, because the tools that are not named here were never handed to the process.
         argv.push("--tools".into());
         argv.push(tools.join(","));
     }

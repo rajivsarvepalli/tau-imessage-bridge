@@ -30,6 +30,51 @@ pub fn default_work_root() -> PathBuf {
     scratch_root().join("iMessageBridge").join("work")
 }
 
+/// Create `path` if needed and leave it readable only by this user.
+///
+/// The default scratch root is per-user, but when `TMPDIR` is unset the fallback is `/tmp`, and a
+/// thread's working directory holds a transcript of somebody's messages plus whatever the task
+/// downloaded about them. 0700 costs nothing and does not depend on who else can see the parent.
+pub fn ensure_private(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// The mode of a directory as three octal digits, for `doctor` and `bridge workspace`.
+#[cfg(unix)]
+pub fn mode(path: &Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    match std::fs::metadata(path) {
+        Ok(meta) => format!("{:03o}", meta.permissions().mode() & 0o777),
+        Err(_) => "????".to_string(),
+    }
+}
+
+#[cfg(not(unix))]
+pub fn mode(_path: &Path) -> String {
+    "n/a".to_string()
+}
+
+/// Whether a path is readable only by its owner. On the paths that are not (a work root created by
+/// hand, or by an older version) `doctor` says so rather than leaving a stranger's texts in a
+/// directory every account on the Mac can list.
+pub fn is_private(path: &Path) -> bool {
+    mode(path)
+        .parse::<u32>()
+        .map(|bits| bits & 0o077 == 0)
+        .unwrap_or(true)
+}
+
+#[cfg(not(unix))]
+pub fn mode(_path: &Path) -> String {
+    "n/a".to_string()
+}
+
 /// Substitute `$VAR` and `${VAR}`, then a leading `~`.
 fn expand_vars(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
