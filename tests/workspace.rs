@@ -125,3 +125,118 @@ fn a_thread_directory_with_no_files_in_it_is_kept() {
     assert!(report.removed.is_empty(), "{report:?}");
     assert_eq!(report.kept, vec!["empty-thread".to_string()]);
 }
+
+// -- what may be sent back out --------------------------------------------
+
+fn file_in(f: &Fixture, name: &str, bytes: usize) -> std::path::PathBuf {
+    let dir = f.dir.join("work").join("15551234567");
+    std::fs::create_dir_all(&dir).expect("the thread workspace");
+    let path = dir.join(name);
+    std::fs::write(&path, vec![b'x'; bytes]).expect("write the file");
+    path
+}
+
+fn friend(f: &Fixture) -> imessage_bridge::config::Contact {
+    f.config
+        .contact_for(support::FRIEND, "")
+        .expect("Friend is allowlisted")
+        .clone()
+}
+
+#[test]
+fn a_file_in_the_threads_own_workspace_may_be_sent() {
+    let f = fixture(json!({}));
+    let path = file_in(&f, "chart.png", 900);
+    let allowed = workspace::sendable(&f.config, &friend(&f), &path.to_string_lossy())
+        .expect("it is inside the workspace");
+    assert!(
+        allowed.to_string_lossy().ends_with("chart.png"),
+        "{allowed:?}"
+    );
+
+    // A relative path means "in my working directory", because that is where the model was told it
+    // is running.
+    let relative = workspace::sendable(&f.config, &friend(&f), "chart.png").expect("relative");
+    assert_eq!(relative, allowed);
+}
+
+#[test]
+fn nothing_outside_the_workspace_leaves_the_machine() {
+    let f = fixture(json!({}));
+    // The workspace has to exist for the containment rule to be the thing under test.
+    file_in(&f, "mine.png", 10);
+    let outside = f.dir.join("elsewhere.txt");
+    std::fs::write(&outside, "somebody's secrets").expect("write outside the workspace");
+    for probe in [
+        outside.to_string_lossy().to_string(),
+        "/etc/passwd".to_string(),
+        format!(
+            "{}/.ssh/id_ed25519",
+            std::env::var("HOME").unwrap_or_default()
+        ),
+        f.dir
+            .join("work")
+            .join("other-contact")
+            .join("report.pdf")
+            .to_string_lossy()
+            .to_string(),
+    ] {
+        let error = workspace::sendable(&f.config, &friend(&f), &probe)
+            .expect_err(&format!("{probe} was allowed out"));
+        assert!(
+            error.contains("outside") || error.contains("no such file"),
+            "{probe}: {error}"
+        );
+    }
+}
+
+#[test]
+fn a_symlink_out_of_the_workspace_is_not_a_way_out() {
+    let f = fixture(json!({}));
+    let secret = f.dir.join("secret.txt");
+    std::fs::write(&secret, "id_ed25519").expect("write the target");
+    let dir = f.dir.join("work").join("15551234567");
+    std::fs::create_dir_all(&dir).expect("the workspace");
+    std::os::unix::fs::symlink(&secret, dir.join("chart.png")).expect("symlink into the workspace");
+    let error = workspace::sendable(&f.config, &friend(&f), "chart.png")
+        .expect_err("a link to the operator's files is not a file to send");
+    assert!(error.contains("outside"), "{error}");
+}
+
+#[test]
+fn a_directory_an_empty_file_and_an_oversized_file_are_all_refused() {
+    let f = fixture(json!({"limits": {"max_attachment_mb": 1}}));
+    let dir = f.dir.join("work").join("15551234567");
+    std::fs::create_dir_all(dir.join("build")).expect("the workspace");
+    assert!(
+        workspace::sendable(&f.config, &friend(&f), "build")
+            .expect_err("a directory is not a file")
+            .contains("not a file")
+    );
+    file_in(&f, "empty.png", 0);
+    assert!(
+        workspace::sendable(&f.config, &friend(&f), "empty.png")
+            .expect_err("an empty file is not an attachment")
+            .contains("empty")
+    );
+    file_in(&f, "big.png", 2 * 1024 * 1024);
+    let error = workspace::sendable(&f.config, &friend(&f), "big.png")
+        .expect_err("2 MB is over the 1 MB cap in this config");
+    assert!(error.contains("over the 1 MB cap"), "{error}");
+}
+
+#[test]
+fn an_empty_path_and_a_workspace_that_does_not_exist_yet_are_both_said() {
+    let f = fixture(json!({}));
+    assert_eq!(
+        workspace::sendable(&f.config, &friend(&f), "   ").expect_err("no path"),
+        "no path"
+    );
+    let nobody = f
+        .config
+        .contact_for("+15559998888", "")
+        .expect("allowlisted");
+    let error = workspace::sendable(&f.config, nobody, "report.pdf")
+        .expect_err("that contact has never had a turn");
+    assert!(error.contains("no workspace yet"), "{error}");
+}

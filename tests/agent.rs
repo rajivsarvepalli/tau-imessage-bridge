@@ -1359,3 +1359,115 @@ fn the_shipped_rules_name_the_workspace_boundary() {
         "the capability ceiling left the rules file"
     );
 }
+
+#[test]
+fn the_turn_is_told_how_to_send_a_file() {
+    let f = fixture(json!({}));
+    let prompt = agent::build_prompt(&f.config, &turn(&f, &["send me the chart"]));
+    println!("{prompt}");
+    let line = prompt
+        .lines()
+        .find(|line| line.starts_with("To send a file"))
+        .expect("the attachment contract is in the header");
+    assert!(line.contains("ATTACH <path>"), "{line}");
+    assert!(line.contains("inside the working directory"), "{line}");
+    assert!(line.contains("up to 2 per turn"), "{line}");
+    // The fixture caps attachments at 1 MB; the sentence quotes whatever the config says.
+    assert!(line.contains("under 1 MB each"), "{line}");
+    // It is one sentence per line, not a wall of continuation whitespace: the model reads this.
+    assert!(
+        !line.contains("  "),
+        "double space from a line continuation: {line}"
+    );
+}
+
+#[test]
+fn no_hint_is_offered_when_files_are_switched_off() {
+    let f = fixture(json!({"media": {"outbound": false}}));
+    let prompt = agent::build_prompt(&f.config, &turn(&f, &["send me the chart"]));
+    assert!(!prompt.contains("To send a file"), "{prompt}");
+    assert!(!agent::attach_hint(&f.config).contains("ATTACH"));
+}
+
+// -- attachment requests --------------------------------------------------
+
+#[test]
+fn an_attachment_line_is_taken_out_of_the_answer() {
+    let (body, files, dropped) =
+        agent::split_attachments("Here is the chart.\nATTACH /tmp/work/1555/chart.png\n", 2);
+    assert_eq!(body, "Here is the chart.");
+    assert_eq!(files, vec!["/tmp/work/1555/chart.png".to_string()]);
+    assert_eq!(dropped, 0);
+    assert!(
+        !body.contains("ATTACH"),
+        "the marker must never reach a phone: {body}"
+    );
+}
+
+#[test]
+fn the_marker_survives_the_shapes_a_model_reaches_for() {
+    for line in [
+        "ATTACH /tmp/a.png",
+        "attach /tmp/a.png",
+        "Attach: /tmp/a.png",
+        "- ATTACH /tmp/a.png",
+        "`ATTACH /tmp/a.png`",
+        "> ATTACH /tmp/a.png",
+    ] {
+        let (body, files, dropped) = agent::split_attachments(&format!("note\n{line}"), 2);
+        assert_eq!(files, vec!["/tmp/a.png".to_string()], "{line} -> {files:?}");
+        assert_eq!(body, "note", "{line} left the marker line in: {body}");
+        assert_eq!(dropped, 0, "{line}");
+    }
+}
+
+#[test]
+fn a_second_file_and_a_duplicate_are_dropped_not_sent() {
+    let (body, files, dropped) =
+        agent::split_attachments("ATTACH /a\nATTACH /b\nATTACH /a\nATTACH /c", 2);
+    assert_eq!(files, vec!["/a".to_string(), "/b".to_string()]);
+    assert_eq!(dropped, 2, "the duplicate and the third file");
+    assert_eq!(body, "");
+}
+
+#[test]
+fn a_path_with_spaces_and_a_quoted_marker_still_parses() {
+    let (body, files, _) = agent::split_attachments("ATTACH \"/tmp/my chart.png\"", 2);
+    assert_eq!(files, vec!["/tmp/my chart.png".to_string()]);
+    assert_eq!(body, "");
+}
+
+#[test]
+fn a_bare_attach_line_is_not_a_path() {
+    let (body, files, dropped) = agent::split_attachments("ATTACH\nATTACH    ", 2);
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(dropped, 2);
+    assert_eq!(body, "");
+}
+
+#[test]
+fn a_path_that_is_only_part_of_a_sentence_is_left_as_prose() {
+    // "I can ATTACH the file later" is a sentence, not a request. A line has to *start* with the
+    // marker, or the bridge would send files the model never meant to send.
+    let (body, files, _) = agent::split_attachments("I can ATTACH it later, /tmp/x.png", 2);
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(body, "I can ATTACH it later, /tmp/x.png");
+}
+
+#[test]
+fn splitting_leaves_a_multi_bubble_answer_intact() {
+    let (body, files, _) = agent::split_attachments(
+        "Deploy is green.\n---\nThe chart is below.\nATTACH /tmp/work/chart.png\n",
+        2,
+    );
+    assert_eq!(files, vec!["/tmp/work/chart.png".to_string()]);
+    assert!(body.contains("---"), "{body}");
+    let f = fixture(json!({"reply": {"split_token": "\n---\n"}}));
+    assert_eq!(
+        agent::fit_bubbles(&body, &f.config),
+        vec![
+            "Deploy is green.".to_string(),
+            "The chart is below.".to_string()
+        ]
+    );
+}

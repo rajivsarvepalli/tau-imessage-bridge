@@ -463,6 +463,18 @@ impl State {
         self.data.sends.drain(0..excess);
     }
 
+    /// Did the bridge send *anything* to this thread in the last `window` seconds?
+    ///
+    /// An outbound row with no text but an attachment is how Messages echoes a file the bridge just
+    /// sent, and it matches nothing in `sends` by text — so without this the echo of a photo reads as
+    /// the operator taking over the conversation and silences the thread for twenty minutes.
+    pub fn recent_send(&self, chat_guid: &str, at: f64, window: f64) -> bool {
+        self.data
+            .sends
+            .iter()
+            .any(|note| note.chat == chat_guid && at - note.at <= window && note.at <= at + window)
+    }
+
     pub fn is_our_send(&self, chat_guid: &str, text: &str, at: f64, window: f64) -> bool {
         for entry in self.data.sends.iter().rev() {
             if entry.chat != chat_guid {

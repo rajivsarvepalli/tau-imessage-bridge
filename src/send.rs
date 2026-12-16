@@ -202,6 +202,55 @@ impl Messenger {
         }
     }
 
+    /// The exact argv [`send_file`] will run, factored out so the attachment path is testable
+    /// without Messages.
+    pub fn send_file_argv(
+        &self,
+        script: &str,
+        chat_guid: &str,
+        path: &str,
+        handle: &str,
+        timeout: f64,
+    ) -> Vec<String> {
+        vec![
+            self.osascript.clone(),
+            script.to_string(),
+            chat_guid.to_string(),
+            path.to_string(),
+            handle.to_string(),
+            ((timeout - 5.0).max(10.0) as i64).to_string(),
+        ]
+    }
+
+    /// Send one file as an attachment. The path is expected to have been checked already — see
+    /// [`crate::workspace::sendable`] — because the interesting failure of an attachment is not
+    /// "Messages refused" but "the bridge offered somebody's ssh key".
+    pub fn send_file(&self, chat_guid: &str, path: &str, handle: &str, timeout: f64) -> Outcome {
+        if path.trim().is_empty() {
+            return Outcome::new(false, "nothing to attach");
+        }
+        let script = match self.script("attach.applescript") {
+            Ok(script) => script,
+            Err(exc) => return Outcome::new(false, exc.to_string()),
+        };
+        let argv = self.send_file_argv(&script, chat_guid, path, handle, timeout);
+        match self.runner.run(&argv, timeout, None) {
+            Ok(exec) if exec.ok() => {
+                let stdout = exec.stdout.trim();
+                Outcome::new(
+                    true,
+                    if stdout.is_empty() {
+                        format!("attached {path}")
+                    } else {
+                        stdout.to_string()
+                    },
+                )
+            }
+            Ok(exec) => Outcome::new(false, explain(&exec.stderr)),
+            Err(exc) => Outcome::new(false, exc.to_string()),
+        }
+    }
+
     /// Ask Messages whether it has this conversation. `-1728` means it does not.
     pub fn thread_exists(&self, chat_id: &str, timeout: f64) -> Outcome {
         let script = match self.script("open.applescript") {
@@ -586,6 +635,12 @@ impl From<Outcome> for bool {
 /// embedded caller could drive a different transport without touching the loop.
 pub trait Delivery {
     fn send_text(&self, chat_guid: &str, text: &str, handle: &str, timeout: f64) -> Outcome;
+    /// Send a file into the thread. Anything that cannot — no transport, no permission — is an
+    /// `Outcome` with a reason, never an error the loop has to guess at.
+    fn send_file(&self, chat_guid: &str, path: &str, handle: &str, timeout: f64) -> Outcome {
+        let _ = (chat_guid, path, handle, timeout);
+        Outcome::new(false, "this transport cannot send files")
+    }
     fn thread_exists(&self, chat_id: &str, timeout: f64) -> Outcome;
     fn raise_thread(&self, handle: &str) -> Outcome;
     fn open_thread(&self, chat_id: &str, handle: &str, timeout: f64) -> Outcome;
@@ -626,6 +681,10 @@ pub trait Delivery {
 impl Delivery for Messenger {
     fn send_text(&self, chat_guid: &str, text: &str, handle: &str, timeout: f64) -> Outcome {
         Messenger::send_text(self, chat_guid, text, handle, timeout)
+    }
+
+    fn send_file(&self, chat_guid: &str, path: &str, handle: &str, timeout: f64) -> Outcome {
+        Messenger::send_file(self, chat_guid, path, handle, timeout)
     }
     fn thread_exists(&self, chat_id: &str, timeout: f64) -> Outcome {
         Messenger::thread_exists(self, chat_id, timeout)

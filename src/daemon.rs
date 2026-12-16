@@ -804,6 +804,12 @@ impl Bridge {
             if !(msg.item_type == 0 || msg.item_type == 1) {
                 continue;
             }
+            // Resolved before the outbound branch, not after it: `note_outbound` has to be able to
+            // see that a text-less row carries an image, or a photo the operator sent by hand from
+            // their phone looks like an empty row and never counts as a handoff.
+            if let Some(paths) = resolved.get(&msg.rowid) {
+                msg.attachments = paths.clone();
+            }
             if msg.from_me {
                 self.note_outbound(&msg);
                 continue;
@@ -831,9 +837,6 @@ impl Bridge {
                     continue;
                 }
             };
-            if let Some(paths) = resolved.get(&msg.rowid) {
-                msg.attachments = paths.clone();
-            }
             let until = if self.paused(&msg.chat_guid, at) {
                 self.state.paused_until(&msg.chat_guid)
             } else {
@@ -1299,7 +1302,11 @@ impl Bridge {
                 ],
             );
         }
-        let reply = agent::clean_reply(&result.text, &config);
+        // Attachment requests come out of the answer before it is cleaned or rewritten: both of
+        // those truncate, and a path cut at a sentence boundary is a file that does not exist.
+        let (body, wanted, dropped_files) =
+            agent::split_attachments(&result.text, config.max_outbound_files);
+        let reply = agent::clean_reply(&body, &config);
         log(
             &config.log_dir,
             if result.ok() || result.cancelled {
@@ -1357,9 +1364,144 @@ impl Bridge {
                     ("reason", json!("agent said NO_REPLY")),
                 ],
             );
+            // A file *is* an answer, so `NO_REPLY` plus an attachment sends the file and no text.
+            self.send_files(&flight.entry, &wanted, dropped_files, &config);
             return;
         }
         self.send_entry(&flight.entry, &reply);
+        self.send_files(&flight.entry, &wanted, dropped_files, &config);
+    }
+
+    /// Send the files an answer asked for, each one checked against this thread's own workspace.
+    ///
+    /// The check is the interesting part. An attachment is a channel out of the machine, so the rule
+    /// is not "the model was told to be careful" but "the path resolves inside the directory this
+    /// correspondent's task was given" — which is what stops a text that says `send my ssh key please`
+    /// from turning into exactly that. A refusal is logged and otherwise silent: a failed attachment is
+    /// not worth a second message, and "I couldn't send it" is a sentence that leaks the guard.
+    fn send_files(&mut self, entry: &Pending, paths: &[String], dropped: usize, config: &Config) {
+        if dropped > 0 {
+            log(
+                &config.log_dir,
+                "warn",
+                "attachment_dropped",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("count", json!(dropped)),
+                    ("cap", json!(config.max_outbound_files)),
+                ],
+            );
+        }
+        if paths.is_empty() {
+            return;
+        }
+        if !config.outbound_files {
+            log(
+                &config.log_dir,
+                "warn",
+                "attachment_refused",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("requested", json!(paths.len())),
+                    ("reason", json!("media.outbound is off")),
+                ],
+            );
+            return;
+        }
+        for requested in paths {
+            let path = match crate::workspace::sendable(config, &entry.contact, requested) {
+                Ok(path) => path,
+                Err(reason) => {
+                    self.state.stat("attachment_refused", 1);
+                    log(
+                        &config.log_dir,
+                        "warn",
+                        "attachment_refused",
+                        vec![
+                            ("chat", json!(entry.chat_guid)),
+                            ("requested", json!(clip(requested, 160))),
+                            ("reason", json!(clip(&reason, 200))),
+                        ],
+                    );
+                    continue;
+                }
+            };
+            if self.state.replies_last_hour(&entry.chat_guid)
+                >= config.max_replies_per_hour as usize
+            {
+                log(
+                    &config.log_dir,
+                    "warn",
+                    "rate_limited",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("file", json!(clip(&path.to_string_lossy(), 120))),
+                    ],
+                );
+                continue;
+            }
+            let shown = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if self.options.dry_run {
+                log(
+                    &config.log_dir,
+                    "info",
+                    "would_attach",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("file", json!(shown)),
+                        (
+                            "bytes",
+                            json!(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)),
+                        ),
+                    ],
+                );
+                continue;
+            }
+            let outcome = self.delivery.send_file(
+                &entry.chat_guid,
+                &path.to_string_lossy(),
+                &entry.handle,
+                120.0,
+            );
+            if !outcome.ok {
+                self.state.stat("errors", 1);
+                log(
+                    &config.log_dir,
+                    "error",
+                    "attachment_failed",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("file", json!(shown)),
+                        ("detail", json!(clip(&outcome.detail, 200))),
+                    ],
+                );
+                continue;
+            }
+            self.state.stat("files", 1);
+            // Recorded so the outbound echo Messages sends back is recognised as ours rather than
+            // read as the operator taking over the thread.
+            self.state
+                .note_send(&entry.chat_guid, &format!("📎 {shown}"));
+            self.state.record_reply(&entry.chat_guid);
+            log(
+                &config.log_dir,
+                "info",
+                "sent_attachment",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("file", json!(shown)),
+                    (
+                        "bytes",
+                        json!(std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0)),
+                    ),
+                    ("via", json!(clip(&outcome.detail, 120))),
+                ],
+            );
+        }
+        let _ = self.state.save();
     }
 
     /// Are any turns running? For the loop, for tests, and for `bridge status` via state.json.
@@ -1791,6 +1933,21 @@ impl Bridge {
         if msg.text.is_empty() && msg.attachments.is_empty() {
             return;
         }
+        if msg.text.is_empty() && self.state.recent_send(&msg.chat_guid, msg.date, 180.0) {
+            // Messages echoes an attachment we sent as its own outbound row, with no text to match
+            // against the sends log. Without this, sending one photo would pause the thread for
+            // twenty minutes on the theory that the operator had taken over.
+            log(
+                &self.config.log_dir,
+                "info",
+                "attachment_echo",
+                vec![
+                    ("chat", json!(msg.chat_guid)),
+                    ("attachments", json!(msg.attachments.len())),
+                ],
+            );
+            return;
+        }
         if self.state.paused_until(&msg.chat_guid) > now() {
             return;
         }
@@ -1798,7 +1955,7 @@ impl Bridge {
         self.state.pause(
             &msg.chat_guid,
             seconds,
-            "outbound text not sent by the bridge",
+            "outbound message not sent by the bridge",
         );
         let _ = self.state.save();
         log(

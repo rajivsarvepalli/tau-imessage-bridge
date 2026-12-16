@@ -496,6 +496,10 @@ impl Harness for RealHarness {
 #[derive(Clone, Default)]
 pub struct RecordingDelivery {
     pub sent: Arc<Mutex<Vec<(String, String)>>>,
+    /// Files the bridge asked Messages to attach, as (chat, path).
+    pub attached: Arc<Mutex<Vec<(String, String)>>>,
+    /// Make every attachment fail, to exercise the failed-send path.
+    pub fail_files: Arc<Mutex<bool>>,
     pub reacted: Arc<Mutex<Vec<ReactCall>>>,
     pub opened: Arc<Mutex<Vec<String>>>,
     pub typing_pulses: Arc<Mutex<usize>>,
@@ -521,6 +525,14 @@ impl RecordingDelivery {
 
     pub fn fail_sends(&self) {
         *self.fail_sends.lock().unwrap() = true;
+    }
+
+    pub fn fail_files(&self) {
+        *self.fail_files.lock().unwrap() = true;
+    }
+
+    pub fn attached(&self) -> Vec<(String, String)> {
+        self.attached.lock().unwrap().clone()
     }
 
     pub fn fail_reactions(&self) {
@@ -567,6 +579,17 @@ impl imessage_bridge::send::Delivery for RecordingDelivery {
     fn open_thread(&self, chat_id: &str, _handle: &str, _timeout: f64) -> Outcome {
         self.opened.lock().unwrap().push(chat_id.to_string());
         Outcome::new(true, format!("focused {chat_id}"))
+    }
+
+    fn send_file(&self, chat_guid: &str, path: &str, _handle: &str, _timeout: f64) -> Outcome {
+        if *self.fail_files.lock().unwrap() {
+            return Outcome::new(false, "-1712 AppleEvent timed out");
+        }
+        self.attached
+            .lock()
+            .unwrap()
+            .push((chat_guid.to_string(), path.to_string()));
+        Outcome::new(true, format!("chat:{chat_guid}"))
     }
 
     fn react(
@@ -992,6 +1015,7 @@ pub fn messenger(dir: &TempDir, runner: Arc<Scripted>) -> imessage_bridge::send:
     std::fs::create_dir_all(&scripts).expect("applescript dir");
     std::fs::write(scripts.join("send.applescript"), "-- stub").expect("stub script");
     std::fs::write(scripts.join("open.applescript"), "-- stub").expect("stub script");
+    std::fs::write(scripts.join("attach.applescript"), "-- stub").expect("stub script");
     let helper = dir.join("ibreact");
     std::fs::write(&helper, "#!/bin/sh\nexit 0\n").expect("stub helper");
     #[cfg(unix)]

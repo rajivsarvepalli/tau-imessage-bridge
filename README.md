@@ -153,8 +153,9 @@ Sections, with defaults:
 | `reply.no_reply_token` | `NO_REPLY` | the answer that means "send nothing" |
 | `reply.split_token` | `""` | e.g. `"\n---\n"` to allow several bubbles |
 | `reply.typing_indicator`, `reply.typing_interval_seconds` | `false`, `2.5` | Messages' own three-dot bubble; pulses the composer, so it takes focus for a moment |
-| `limits.max_replies_per_hour` | `40` | per thread |
-| `limits.takeover_pause_minutes` | `20` | how long a hand-written reply silences the thread |
+| `media.outbound` | `true` | let an answer bring a file with it. The path must be inside that thread's workspace |
+| `media.max_per_turn` | `2` | how many files one answer may attach (1–5) |
+| `limits.max_replies_per_hour` | `40` | per thread || `limits.takeover_pause_minutes` | `20` | how long a hand-written reply silences the thread |
 | `limits.pause_operator_thread` | `false` | your own outbound text usually means another device, not a handoff |
 | `logging.dir` | `$TMPDIR/iMessageBridge/logs` | JSONL, rolled and pruned by the daemon itself; scratch by default because a log is not a record |
 | `logging.state_dir` | `~/Library/Application Support/iMessageBridge/state` | one JSON file: watermarks, pauses, retry queue. Never reclaimed — losing it re-sends old answers |
@@ -306,6 +307,35 @@ name, so this is separation and capability control, not a kernel jail. Enforcing
 wrapping the harness in `sandbox-exec` or a container, which no configuration in this file can promise
 on your behalf.
 
+## Sending a file back
+
+`reply.max_chars` tells the model to put long material in a file, and a path on your disk is not a
+thing a phone can open. So an answer can bring the file with it: the turn writes
+`ATTACH /absolute/path` on a line of its own, the bridge strips the marker out of the text and sends
+the file after it, through the same AppleScript path as a text — `send`'s direct parameter takes
+either a file or a string, and there is no "attach" verb in Messages' dictionary.
+
+An attachment is a channel **out** of the machine, so the rule is a path check and not a sentence in a
+prompt: the file must resolve, symlinks followed, inside that thread's own workspace. `/etc/passwd`,
+`~/.ssh/id_ed25519`, and another correspondent's report are all refused by the same rule that lets
+`chart.png` go, and a refusal is logged as `attachment_refused` rather than announced in the thread —
+"I couldn't send it" is a sentence that leaks the guard. `media.max_per_turn` (2) caps how many files
+one answer may bring, and `limits.max_attachment_mb` bounds each one in both directions.
+
+Three details worth knowing:
+
+- A failed attachment is **not** queued for retry. A text that arrives four hours late is still the
+  answer; a photo that arrives after the conversation moved on is a stranger sending you images.
+- Messages writes an outbound row for a file the bridge sent. That row has no text, so it used to be
+  invisible to the handoff check — and once the check could see it, it read as the operator taking
+  over and silenced the thread for twenty minutes. It is recognised as our own echo now, and the
+  fix also means a photo the operator *does* send by hand counts as a handoff, which it always should
+  have.
+- `NO_REPLY` plus an `ATTACH` line sends the file and no prose. Sometimes the document is the answer.
+
+Manual: `bridge send <chat-or-handle> [text…] --file /path/to.pdf`, repeatable. The CLI skips the
+workspace check — you typed the path — but still checks it is a file.
+
 ## How the harness is called
 
 Per turn, in the thread's working directory:
@@ -372,17 +402,17 @@ bridge once                    one poll, then exit
 bridge dry-run [--replay N]    everything except sending
 bridge doctor [-x|--permissions]
 bridge chats [-n 15] [--days 30]
-bridge status [--json]         watermark, stats, threads, what is waiting to send
-bridge logs [-n 25] [--grep x]
+bridge status [--json]         watermark, stats, threads, running turns, what is waiting to send
+bridge logs [-n 25] [--grep x]  also reads rolled copies, back as far as you ask
 bridge ask "<text>" [--contact C] [--fresh] [--show-prompt]
-bridge send <chat-or-handle> <text…>
+bridge send <chat-or-handle> <text…> [--file path]
+bridge workspace [--prune N [--yes]]  thread directories: sizes, ages, clearing the stale ones
 bridge react <chat> <tapback> [--match text] [--list]
 bridge pause|resume [--chat C] [--seconds N]
 bridge probe [--chat C] [--react|--typing|--tree|--drill A|B|--send text|--all]
 bridge rewind (--rows N | --to ROWID) [--yes]
 bridge grant [--pane read|automation|accessibility]
 bridge where                   resolved paths, for scripts and bug reports
-bridge workspace [--prune N [--yes]]  thread directories: sizes, ages, clearing the stale ones
 bridge identity [app]          code identity, used by install.sh
 ```
 
@@ -468,7 +498,7 @@ Your Messages history is untouched: the bridge never wrote to it.
 ```
 src/            config, db, state, agent, react, send, media, grant, probe, doctor, daemon, cli
 native/         ibreact.swift (tapbacks via Accessibility), ibridge_main.swift (bundle launcher)
-applescript/    send.applescript, open.applescript
+applescript/    send.applescript, attach.applescript, open.applescript
 rules/          operator.example.md — the system prompt, written by you
 tests/          427 tests: fakes for chat.db, the harness and Messages
 scripts/        install.sh, uninstall.sh, build-react.sh, test.sh

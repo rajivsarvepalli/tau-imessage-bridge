@@ -445,6 +445,12 @@ pub struct Config {
     pub pause_operator_thread: bool,
     pub unlisted_notice_seconds: f64,
     pub max_attachment_bytes: i64,
+    /// Let an answer bring a file with it. The path has to be inside the thread's own workspace, so
+    /// switching this off is about not wanting files to leave the machine at all.
+    pub outbound_files: bool,
+    /// How many files one answer may attach. Two is a chart and its CSV; twenty is somebody's home
+    /// directory arriving in a group thread.
+    pub max_outbound_files: usize,
 
     pub log_dir: String,
     pub state_dir: String,
@@ -588,6 +594,7 @@ impl Config {
 
         let agent = raw.obj("agent");
         let task = raw.obj("task");
+        let media = raw.obj("media");
         let helpers = raw.obj("helpers");
         let root = paths::install_root();
         let rules_value = agent.str_or("rules_file", "rules/operator.example.md");
@@ -796,6 +803,8 @@ impl Config {
             pause_operator_thread: limits.bool_or("pause_operator_thread", false),
             unlisted_notice_seconds: limits.f64_or("unlisted_notice_minutes", 60.0) * 60.0,
             max_attachment_bytes: limits.i64_or("max_attachment_mb", 12) * 1024 * 1024,
+            outbound_files: media.bool_or("outbound", true),
+            max_outbound_files: media.i64_or("max_per_turn", 2).clamp(1, 5) as usize,
 
             log_dir,
             state_dir,

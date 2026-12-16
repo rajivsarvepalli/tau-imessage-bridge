@@ -7,7 +7,7 @@ mod support;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Command;
-use support::{FRIEND_CHAT, FakeDatabase, TempDir, fixture, fixture_with_db};
+use support::{FRIEND, FRIEND_CHAT, FakeDatabase, TempDir, fixture, fixture_with_db};
 
 struct Output {
     code: i32,
@@ -504,4 +504,26 @@ fn once_bounds_the_log_even_when_it_cannot_read_the_database() {
         dir.join("notes.txt").exists(),
         "the sweep deleted a file it did not create"
     );
+}
+
+#[test]
+fn send_needs_a_message_or_a_file_and_says_which() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["send", FRIEND, ""]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("nothing to send"), "{}", out.stderr);
+}
+
+#[test]
+fn a_missing_attachment_is_named_rather_than_half_sent() {
+    let f = fixture(json!({}));
+    let out = bridge(
+        &f.path,
+        &["send", FRIEND, "here", "--file", "/no/such/file.pdf"],
+    );
+    // The text goes out (the fixture's osascript is missing, so it fails), and the attachment says
+    // exactly why it did not.
+    assert_eq!(out.code, 1, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("/no/such/file.pdf"), "{}", out.stdout);
+    assert!(out.stdout.contains("failed"), "{}", out.stdout);
 }

@@ -95,6 +95,25 @@ fn budget_line(config: &Config) -> String {
 
 pub const SPLIT_HINT: &str = "More than one bubble is allowed: put %s alone on its own line between them. Use it where the\nanswer has genuinely separate parts — what happened, what you did next, what you need from\nthem — not as decoration, and never send the marker itself.\n";
 
+/// How an answer sends a file, spelled out for the model in the turn header.
+///
+/// Only worth stating when the config allows files: telling the model about a channel that refuses
+/// everything it tries produces a reply that promises a photo and delivers nothing.
+pub fn attach_hint(config: &Config) -> String {
+    if !config.outbound_files {
+        return String::new();
+    }
+    format!(
+        "To send a file with the answer, put `{ATTACH_MARKER} <path>` on a line of its own. Only \
+         files inside the working directory are sent, up to {} per turn, under {} MB each; anything \
+         else is dropped in silence, so never say you sent a file you only asked for. The marker \
+         line is stripped before the text is delivered — do not mention it, and do not put the path \
+         in the message as well.",
+        config.max_outbound_files,
+        (config.max_attachment_bytes / (1024 * 1024)).max(0),
+    )
+}
+
 /// The closing instruction, which has to know whether multi-bubble replies are switched on.
 pub fn tail(config: &Config) -> String {
     let hint = if config.split_token.trim().is_empty() {
@@ -314,6 +333,10 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
         format!("tier: {}", contact.tier),
         format!("working directory: {}", work_dir(config, contact)),
     ];
+    let attach = attach_hint(config);
+    if !attach.is_empty() {
+        parts.push(attach.trim().to_string());
+    }
     if !turn.reaction.is_empty() {
         parts.push(format!(
             "acknowledgement already sent: {} tapback ({})",
@@ -1152,6 +1175,57 @@ pub fn fit_bubbles(text: &str, config: &Config) -> Vec<String> {
     let joined = parts.split_off(config.max_bubbles - 1).join(" ");
     parts.push(joined);
     parts
+}
+
+/// How an answer asks for a file to be sent with it: `ATTACH /absolute/path` on a line of its own.
+pub const ATTACH_MARKER: &str = "ATTACH";
+
+/// Take the attachment requests out of an answer, returning the text without them, the paths that
+/// were asked for, and how many were dropped for going past `max`.
+///
+/// Parsing happens before `clean_reply` rather than after, because `clean_reply` truncates and a path
+/// cut at a sentence boundary is a file that does not exist. It happens before the rewrite pass for
+/// the same reason: a cut that lost the marker would silently send no file.
+///
+/// The marker is tolerant of the shapes a model reaches for — `- ATTACH x`, `` `ATTACH: x` ``,
+/// `> ATTACH x` — because a contract that only works when punctuated exactly is a contract that gets
+/// sent as prose.
+pub fn split_attachments(text: &str, max: usize) -> (String, Vec<String>, usize) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut dropped = 0usize;
+    let mut body: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let bare = line
+            .trim()
+            .trim_start_matches(['-', '*', '+', '>', '`', ' ']);
+        let (head, rest) = match bare.split_once(char::is_whitespace) {
+            Some((head, rest)) => (head.to_ascii_uppercase(), rest),
+            None => (bare.to_ascii_uppercase(), ""),
+        };
+        let head = head.trim_end_matches(':');
+        if head != ATTACH_MARKER {
+            body.push(line.to_string());
+            continue;
+        }
+        let path = rest
+            .trim()
+            .trim_start_matches(':')
+            .trim()
+            .trim_matches(['`', '\'', '"'])
+            .trim()
+            .to_string();
+        if path.is_empty() || kept.iter().any(|seen| seen == &path) {
+            // Blank or already asked for: the line is still a marker line, so it never goes out.
+            dropped += 1;
+            continue;
+        }
+        if kept.len() >= max {
+            dropped += 1;
+            continue;
+        }
+        kept.push(path);
+    }
+    (body.join("\n").trim().to_string(), kept, dropped)
 }
 
 /// Split one answer into bubbles on the configured marker. The marker never goes out, and an

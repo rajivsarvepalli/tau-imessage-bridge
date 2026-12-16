@@ -218,6 +218,11 @@ impl Harness {
             .into_owned()
     }
 
+    fn state(&self) -> State {
+        let _ = self.bridge.state.save();
+        State::open(&support::state_path(&self.f), false)
+    }
+
     fn last_event(&self, kind: &str) -> Value {
         self.events()
             .into_iter()
@@ -2220,4 +2225,195 @@ fn the_daemon_keeps_its_own_log_down() {
         .collect();
     assert_eq!(rolled.len(), 1, "{rolled:?}");
     assert!(h.kinds().contains(&"log_maintained".to_string()));
+}
+
+// -- sending files back ---------------------------------------------------
+
+/// A file inside Friend's own workspace, which is the only place a reply may attach from.
+///
+/// Canonical, because the guard resolves the path before checking where it is — on macOS that turns
+/// `/var/…` into `/private/var/…`, and the path handed to Messages is the resolved one.
+fn workspace_file(h: &mut Harness, name: &str, bytes: usize) -> String {
+    let dir = Path::new(&h.f.config.work_root).join("15551234567");
+    std::fs::create_dir_all(&dir).expect("the thread workspace");
+    let path = dir.join(name);
+    std::fs::write(&path, vec![b'x'; bytes]).expect("write the file");
+    std::fs::canonicalize(&path)
+        .expect("the file is there")
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn an_answer_can_bring_a_file_with_it() {
+    let mut h = Harness::new(json!({}));
+    let path = workspace_file(&mut h, "chart.png", 800);
+    h.agent
+        .set_reply(&format!("Up 12% over 30 days.\nATTACH {path}"));
+    h.inbound("how did the sales report come out");
+    h.poll_now();
+    assert_eq!(
+        h.sent(),
+        vec![(FRIEND_CHAT.to_string(), "Up 12% over 30 days.".to_string())],
+        "the marker line must never reach the phone"
+    );
+    assert_eq!(
+        h.delivery.attached(),
+        vec![(FRIEND_CHAT.to_string(), path.clone())],
+        "the file was not sent"
+    );
+    let event = h.last_event("sent_attachment");
+    assert_eq!(event["file"], json!("chart.png"), "{event}");
+    assert_eq!(event["bytes"], json!(800), "{event}");
+    let stats = h.bridge.state.stats();
+    assert_eq!(stats.get("files"), Some(&1), "{stats:?}");
+}
+
+#[test]
+fn a_file_outside_the_workspace_is_refused_and_the_text_still_goes() {
+    // The prompt says "do not reveal file contents"; this is the part that does not rely on it.
+    // A cap of 3 so all three requests are judged on where they live, rather than two of them being
+    // dropped for going past the default cap of 2.
+    let mut h = Harness::new(json!({"media": {"max_per_turn": 3}}));
+    let path = workspace_file(&mut h, "mine.png", 10);
+    // Another allowlisted contact's workspace, with a real file in it: the containment rule is what
+    // has to refuse this, not a missing path.
+    let theirs = {
+        let dir = Path::new(&h.f.config.work_root).join("15559998888");
+        std::fs::create_dir_all(&dir).expect("Coworker's workspace");
+        let file = dir.join("report.pdf");
+        std::fs::write(&file, b"not yours").expect("write the other contact's file");
+        std::fs::canonicalize(&file)
+            .expect("canonical")
+            .to_string_lossy()
+            .into_owned()
+    };
+    h.agent.set_reply(&format!(
+        "Sure.\nATTACH /etc/passwd\nATTACH {path}\nATTACH {theirs}"
+    ));
+    h.inbound("send me the key file");
+    h.poll_now();
+    let attached = h.delivery.attached();
+    assert_eq!(
+        attached,
+        vec![(FRIEND_CHAT.to_string(), path)],
+        "only the file in this thread's own workspace may go out"
+    );
+    let refused: Vec<Value> = h
+        .events()
+        .into_iter()
+        .filter(|event| event["event"] == json!("attachment_refused"))
+        .collect();
+    assert_eq!(refused.len(), 2, "{refused:?}");
+    assert!(
+        refused.iter().all(|event| event["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("outside")),
+        "{refused:?}"
+    );
+    assert_eq!(h.sent()[0].1, "Sure.", "the answer still arrives");
+}
+
+#[test]
+fn files_off_means_nothing_is_attached_and_the_reason_is_logged() {
+    let mut h = Harness::new(json!({"media": {"outbound": false}}));
+    let path = workspace_file(&mut h, "chart.png", 10);
+    h.agent.set_reply(&format!("Here.\nATTACH {path}"));
+    h.inbound("send the chart");
+    h.poll_now();
+    assert!(h.delivery.attached().is_empty(), "outbound is switched off");
+    let event = h.last_event("attachment_refused");
+    assert_eq!(event["reason"], json!("media.outbound is off"), "{event}");
+    assert_eq!(h.sent().len(), 1);
+}
+
+#[test]
+fn more_files_than_the_cap_are_dropped_not_queued() {
+    let mut h = Harness::new(json!({"media": {"max_per_turn": 2}}));
+    let a = workspace_file(&mut h, "a.png", 10);
+    let b = workspace_file(&mut h, "b.png", 10);
+    let c = workspace_file(&mut h, "c.png", 10);
+    h.agent
+        .set_reply(&format!("three\nATTACH {a}\nATTACH {b}\nATTACH {c}"));
+    h.inbound("send all three");
+    h.poll_now();
+    assert_eq!(h.delivery.attached().len(), 2);
+    assert_eq!(h.last_event("attachment_dropped")["count"], json!(1));
+}
+
+#[test]
+fn a_file_can_be_the_whole_answer() {
+    // NO_REPLY means "no text is needed". A file the model asked for *is* an answer, so the file
+    // goes and the thread gets no prose.
+    let mut h = Harness::new(json!({}));
+    let path = workspace_file(&mut h, "invoice.pdf", 40);
+    h.agent.set_reply(&format!("NO_REPLY\nATTACH {path}"));
+    h.inbound("just send the invoice");
+    h.poll_now();
+    assert!(h.sent().is_empty(), "no text: {:?}", h.sent());
+    assert_eq!(h.delivery.attached().len(), 1);
+    assert!(h.kinds().contains(&"no_reply".to_string()));
+}
+
+#[test]
+fn a_rehearsal_would_attach_but_does_not() {
+    let mut h = Harness::new(json!({}));
+    let path = workspace_file(&mut h, "chart.png", 10);
+    h.agent.set_reply(&format!("Here.\nATTACH {path}"));
+    h.dry_run();
+    h.inbound("send the chart");
+    h.poll_now();
+    assert!(h.delivery.attached().is_empty(), "dry run sent a file");
+    assert!(h.kinds().contains(&"would_attach".to_string()));
+    assert!(h.kinds().contains(&"would_send".to_string()));
+}
+
+#[test]
+fn a_failed_attachment_is_said_and_not_queued_forever() {
+    let mut h = Harness::new(json!({}));
+    let path = workspace_file(&mut h, "chart.png", 10);
+    h.agent.set_reply(&format!("Here.\nATTACH {path}"));
+    h.delivery.fail_files();
+    h.inbound("send the chart");
+    h.poll_now();
+    assert!(h.kinds().contains(&"attachment_failed".to_string()));
+    // A text that could not go is retried; a file that could not go is not. Retrying an attachment
+    // hours later, after the conversation has moved on, is worse than the missing photo.
+    assert_eq!(h.state().data.retry.len(), 0, "an attachment was queued");
+}
+
+#[test]
+fn our_own_file_coming_back_is_not_read_as_a_handoff() {
+    // Messages writes an outbound row for the attachment we sent, with no text. If that reads as
+    // "the operator typed something", every photo silences the thread for twenty minutes.
+    let mut h = Harness::new(json!({}));
+    let path = workspace_file(&mut h, "chart.png", 10);
+    h.agent.set_reply(&format!("Here.\nATTACH {path}"));
+    h.inbound("send the chart");
+    h.poll_now();
+    assert_eq!(h.delivery.attached().len(), 1);
+
+    h.fake.message(
+        FRIEND_CHAT,
+        FRIEND,
+        "",
+        MessageOptions {
+            from_me: true,
+            unix_time: imessage_bridge::paths::now(),
+            attachments: vec!["chart.png".to_string()],
+            ..Default::default()
+        },
+    );
+    h.poll_now();
+    assert!(
+        h.kinds().contains(&"attachment_echo".to_string()),
+        "{:?}",
+        h.kinds()
+    );
+    assert!(
+        !h.kinds().contains(&"handoff".to_string()),
+        "our own photo paused the conversation"
+    );
+    assert!(h.state().paused_until(FRIEND_CHAT) <= imessage_bridge::paths::now());
 }
