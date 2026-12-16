@@ -1085,3 +1085,129 @@ fn heartbeat_count(dir: &Path) -> usize {
         })
         .unwrap_or(0)
 }
+
+// -- the rewrite pass ----------------------------------------------------
+
+/// Long enough to be over any sane text budget, short enough to read in a test.
+const LONG: &str = "The deploy landed at 4:12 and all 41 tests passed, though the image push \
+took longer than the build did, so the tag is on the registry now rather than an hour ago.";
+
+const LINKED: &str = "The deploy landed at 4:12 and all 41 tests passed, though the push was slow.\nhttps://example.com/run/41";
+
+#[test]
+fn a_shorter_answer_that_keeps_the_substance_wins() {
+    let cut = agent::keep_shorter(
+        LONG,
+        Some("Deploy landed 4:12, 41 green, image pushed, tag is on the registry."),
+        220,
+    )
+    .expect("the cut was used");
+    assert!(cut.chars().count() < LONG.chars().count(), "{cut}");
+    assert!(cut.contains("4:12"), "the numbers survive: {cut}");
+}
+
+#[test]
+fn a_rewrite_that_grew_is_not_a_rewrite() {
+    let longer = format!("{LONG} And the build log is clean too.");
+    assert!(agent::keep_shorter(LONG, Some(&longer), 220).is_none());
+}
+
+#[test]
+fn a_rewrite_to_one_word_is_not_a_trim() {
+    // "Fine." is what a model answers when it decided the question was rhetorical. It loses the
+    // answer, so the long message is the better of the two.
+    assert!(agent::keep_shorter(LONG, Some("Fine."), 220).is_none());
+}
+
+#[test]
+fn a_rewrite_that_drops_the_link_is_dropped() {
+    // The URL is usually the whole point of the message.
+    let near = "The deploy landed at 4:12 and all 41 tests passed, though the push was slowish.";
+    assert!(agent::keep_shorter(LINKED, Some(near), 220).is_none());
+    let kept = "Deploy landed 4:12, all 41 tests green.\nhttps://example.com/run/41";
+    assert_eq!(
+        agent::keep_shorter(LINKED, Some(kept), 220).as_deref(),
+        Some(kept)
+    );
+}
+
+#[test]
+fn a_rewrite_over_budget_is_not_used() {
+    // 90 characters of trimmed prose against a 60-character target: it trimmed, it just ignored
+    // the number, and the number is why the pass ran.
+    let over = "The deploy landed at 4:12 with 41 green tests and the image tag on the registry.";
+    assert!(agent::keep_shorter(LONG, Some(over), 60).is_none());
+}
+
+#[test]
+fn a_rewrite_arriving_as_a_labeled_block_is_stripped_not_sent() {
+    let cut = agent::keep_shorter(
+        LONG,
+        Some("Reply: \"Deploy at 4:12, 41 green, tag pushed to the registry.\""),
+        220,
+    )
+    .expect("the label is not part of the message");
+    assert!(!cut.starts_with("Reply:"), "{cut}");
+    assert!(!cut.starts_with('"'), "{cut}");
+}
+
+#[test]
+fn a_rewrite_refusal_leaves_the_answer_alone() {
+    for refusal in ["NO_REPLY", "no_reply", "```Deploy at 4:12```"] {
+        assert!(
+            agent::keep_shorter(LONG, Some(refusal), 220).is_none(),
+            "{refusal} is not a shorter answer"
+        );
+    }
+}
+
+#[test]
+fn the_rewrite_is_a_two_second_kind_of_call() {
+    let f = fixture(json!({"reply": {"soft_max_chars": 220, "compress_timeout_seconds": 7}}));
+    let harness = FakeHarness::new("");
+    harness.set_compress_reply("Deploy at 4:12, 41 green, tag pushed to the registry.");
+    let cut = agent::tighten(&f.config, LONG, &harness).expect("the cut is used");
+    assert!(cut.starts_with("Deploy at 4:12"), "{cut}");
+    let argv = &harness.argvs()[0];
+    for flag in ["--no-session", "--no-tools", "--no-extensions"] {
+        assert!(argv.iter().any(|a| a == flag), "{flag} missing: {argv:?}");
+    }
+    assert!(
+        harness.timeouts()[0] <= 30.0,
+        "the cut gets seconds: {:?}",
+        harness.timeouts()
+    );
+    let prompt = harness.last_prompt();
+    assert!(prompt.contains("220 characters or fewer"), "{prompt}");
+    assert!(prompt.contains(LONG), "it is shown the whole answer");
+}
+
+#[test]
+fn a_rewrite_that_did_not_happen_sends_the_long_answer() {
+    let f = fixture(json!({}));
+    // No compress_reply set: the double answers nothing, which is a timeout in all but name.
+    let harness = FakeHarness::new("");
+    assert!(agent::tighten(&f.config, LONG, &harness).is_none());
+    let failing = FakeHarness::failing(1, "harness exploded");
+    assert!(agent::tighten(&f.config, LONG, &failing).is_none());
+}
+
+#[test]
+fn the_turn_states_the_budget_in_numbers() {
+    let f = fixture(json!({
+        "reply": {"soft_max_chars": 200, "max_chars": 900, "max_bubbles": 3}
+    }));
+    let rendered = agent::tail(&f.config);
+    assert!(
+        rendered.contains("200 characters is the target"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("900 characters and 3 bubble(s)"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.trim_end().ends_with("answer NO_REPLY."),
+        "the out is still stated last of all: {rendered}"
+    );
+}

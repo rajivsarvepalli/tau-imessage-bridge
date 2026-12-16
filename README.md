@@ -145,6 +145,8 @@ Sections, with defaults:
 | `agent.rules_file` | `rules/operator.example.md` | appended as the system prompt and seeded as `AGENTS.md` |
 | `agent.without_extensions`, `agent.extra_args` | `[]` | anything else to refuse or to pass on |
 | `reply.max_chars` | `1200` | cut at the last sentence boundary past 55% |
+| `reply.soft_max_chars` | `220` | the target the turn is told, and the trigger for the rewrite pass |
+| `reply.compress`, `reply.compress_timeout_seconds` | `true`, `20` | an answer past the target gets one sessionless call to cut it; a cut that is longer, over budget, missing a link, or missing entirely is discarded and the long answer goes |
 | `reply.strip_markdown` | `true` | no fences, headers, tables or `**` in a text message |
 | `reply.links` | `url_only` | `url_only`, `text_and_url`, `text_only`, `keep` — what `[invoice](https://…)` becomes |
 | `reply.no_reply_token` | `NO_REPLY` | the answer that means "send nothing" |
