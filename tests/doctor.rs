@@ -482,3 +482,72 @@ fn an_unreadable_database_does_not_call_every_group_wrong() {
     assert!(check.ok, "no store means no opinion: {}", check.detail);
     assert!(check.detail.contains("unchecked"), "{}", check.detail);
 }
+
+// -- approvals --------------------------------------------------------------
+
+#[test]
+fn approvals_off_says_so_rather_than_looking_broken() {
+    let f = fixture(json!({}));
+    let check = doctor::check_approvals(&f.config);
+    assert!(check.ok);
+    assert!(check.detail.contains("off"), "{}", check.detail);
+}
+
+#[test]
+fn approvals_on_with_nothing_grantable_is_a_failure() {
+    // A config that can never grant is worse than one that is off: the operator waits for asks that
+    // are refused before anybody sees them. `from_value` refuses to load this, so the check is built
+    // from a config emptied in code.
+    let mut f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    f.config.approval_grant_ceiling.clear();
+    let check = doctor::check_approvals(&f.config);
+    assert!(!check.ok, "{}", check.detail);
+    assert!(
+        check.fix.contains("approvals.grant"),
+        "the fix must name the key: {}",
+        check.fix
+    );
+}
+
+#[test]
+fn approvals_on_without_an_operator_is_a_failure() {
+    let mut f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    f.config.contacts.clear();
+    let check = doctor::check_approvals(&f.config);
+    assert!(!check.ok, "{}", check.detail);
+    assert!(check.fix.contains("operator"), "{}", check.fix);
+}
+
+#[test]
+fn a_working_approvals_setup_reports_what_it_can_grant() {
+    let f = fixture(json!({
+        "approvals": {"enabled": true, "grant": ["bash", "edit"]},
+        "agent": {"tier_tools": {"trusted": ["read", "search"]}}
+    }));
+    let check = doctor::check_approvals(&f.config);
+    assert!(check.ok, "{}", check.detail);
+    assert!(check.detail.contains("bash, edit"), "{}", check.detail);
+    // The check names where asks go, because "on" is not the question the operator is asking.
+    assert!(
+        check.detail.contains("Me") && check.detail.contains("asks go to"),
+        "{}",
+        check.detail
+    );
+}
+
+#[test]
+fn a_contact_that_can_ask_for_nothing_is_pointed_out() {
+    // If every tier already holds the grantable tools, the feature is switched on and can never fire.
+    // Worth one sentence, because the alternative is an operator wondering why nobody ever asks.
+    let f = fixture(json!({
+        "approvals": {"enabled": true, "grant": ["read"]},
+        "agent": {"tier_tools": {"trusted": ["read", "search"]}}
+    }));
+    let check = doctor::check_approvals(&f.config);
+    assert!(check.ok);
+    assert!(
+        check.detail.contains("nothing to ask for"),
+        "{}",
+        check.detail
+    );
+}

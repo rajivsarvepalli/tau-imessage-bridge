@@ -194,6 +194,8 @@ pub struct StateData {
     /// memory because a reminder that dies with a restart is not a reminder.
     #[serde(default)]
     pub schedules: Vec<crate::schedule::Entry>,
+    /// Capability requests waiting on, or settled by, the operator.
+    pub approvals: Vec<crate::approval::Approval>,
     pub last_probe: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -221,6 +223,7 @@ const CAP_OUTBOUND: usize = 400;
 const CAP_SENDS: usize = 80;
 const CAP_REPLY_TIMES: usize = 64;
 const CAP_RETRY: usize = 20;
+const CAP_APPROVALS: usize = 50;
 
 impl State {
     pub fn open(path: &str, rehearsal: bool) -> State {
@@ -541,6 +544,180 @@ impl State {
             }
         }
         false
+    }
+
+    // -- approvals ---------------------------------------------------------
+
+    /// File a request. `false` when the same ask is already open, which is what keeps two messages
+    /// asking for the same thing from producing two notifications.
+    pub fn add_approval(&mut self, approval: crate::approval::Approval) -> bool {
+        let dupe =
+            self.data.approvals.iter().any(|known| {
+                known.status == crate::approval::Status::Open && known.id == approval.id
+            });
+        if dupe {
+            return false;
+        }
+        self.data.approvals.push(approval);
+        self.prune_approvals();
+        true
+    }
+
+    /// Requests waiting on the operator, oldest first: the one they have been waiting longest for is
+    /// the one they should see when they text `approvals`.
+    pub fn open_approvals(&self) -> Vec<crate::approval::Approval> {
+        let mut rows: Vec<crate::approval::Approval> = self
+            .data
+            .approvals
+            .iter()
+            .filter(|row| row.status == crate::approval::Status::Open)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            a.asked
+                .partial_cmp(&b.asked)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    /// Approved and not yet run, oldest first.
+    pub fn approved_approvals(&self) -> Vec<crate::approval::Approval> {
+        let mut rows: Vec<crate::approval::Approval> = self
+            .data
+            .approvals
+            .iter()
+            .filter(|row| row.status == crate::approval::Status::Approved)
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| {
+            a.decided
+                .partial_cmp(&b.decided)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    /// How many open requests this thread already has.
+    pub fn open_for(&self, chat_guid: &str) -> usize {
+        self.data
+            .approvals
+            .iter()
+            .filter(|row| row.status == crate::approval::Status::Open && row.chat == chat_guid)
+            .count()
+    }
+
+    pub fn open_from_handle(&self, handle: &str) -> usize {
+        self.data
+            .approvals
+            .iter()
+            .filter(|row| {
+                row.status == crate::approval::Status::Open
+                    && !handle.is_empty()
+                    && row.handle == handle
+            })
+            .count()
+    }
+
+    /// Settle one by id (exact, or an unambiguous prefix). `None` when nothing open matches.
+    pub fn decide_approval(
+        &mut self,
+        id: &str,
+        status: crate::approval::Status,
+        by: &str,
+        at: f64,
+    ) -> Option<crate::approval::Approval> {
+        let want = id.trim_start_matches('#').to_lowercase();
+        let hits: Vec<usize> = self
+            .data
+            .approvals
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| {
+                row.status == crate::approval::Status::Open && row.id.starts_with(want.as_str())
+            })
+            .map(|(index, _)| index)
+            .collect();
+        match hits.as_slice() {
+            [index] => {
+                let row = &mut self.data.approvals[*index];
+                row.status = status;
+                row.decided = at;
+                row.by = by.to_string();
+                Some(row.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Move a request to a final state whatever it was in. `decide_approval` answers the operator;
+    /// this closes a row the loop has finished with, including an approved one that turned out not to
+    /// be grantable.
+    pub fn settle(
+        &mut self,
+        id: &str,
+        status: crate::approval::Status,
+        by: &str,
+        at: f64,
+    ) -> Option<crate::approval::Approval> {
+        let row = self.data.approvals.iter_mut().find(|row| row.id == id)?;
+        row.status = status;
+        row.decided = at;
+        row.by = by.to_string();
+        Some(row.clone())
+    }
+
+    /// Expire every open request past its deadline, returning them so the caller can say so.
+    pub fn expire_approvals(&mut self, at: f64) -> Vec<crate::approval::Approval> {
+        let mut lapsed: Vec<crate::approval::Approval> = Vec::new();
+        for row in &mut self.data.approvals {
+            if row.status == crate::approval::Status::Open && at >= row.expires {
+                row.status = crate::approval::Status::Expired;
+                row.decided = at;
+                row.by = "deadline".into();
+                lapsed.push(row.clone());
+            }
+        }
+        lapsed
+    }
+
+    pub fn mark_approval_run(&mut self, id: &str, at: f64) {
+        if let Some(row) = self
+            .data
+            .approvals
+            .iter_mut()
+            .find(|row| row.id == id && row.status == crate::approval::Status::Approved)
+        {
+            row.status = crate::approval::Status::Ran;
+            row.decided = at;
+        }
+    }
+
+    /// Settled requests are history: keep the recent ones so `bridge approvals --all` can answer
+    /// "did you ever approve that?", drop the rest.
+    fn prune_approvals(&mut self) {
+        let cap: usize = CAP_APPROVALS;
+        if self.data.approvals.len() <= cap {
+            return;
+        }
+        self.data.approvals.sort_by(|a, b| {
+            let key = |row: &crate::approval::Approval| {
+                if row.status == crate::approval::Status::Open {
+                    row.asked + 1e12
+                } else {
+                    row.decided
+                }
+            };
+            key(b)
+                .partial_cmp(&key(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let excess = self.data.approvals.len() - cap;
+        self.data
+            .approvals
+            .truncate(self.data.approvals.len() - excess);
     }
 
     // -- notices -----------------------------------------------------------

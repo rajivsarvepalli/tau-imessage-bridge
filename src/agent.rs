@@ -114,6 +114,47 @@ pub fn attach_hint(config: &Config) -> String {
     )
 }
 
+/// How a turn asks for a capability its tier did not give it.
+///
+/// Only shown when the ask could actually be granted: the tier has a ceiling, and the operator has
+/// named at least one tool above it. A contract that offers a door to a wall produces answers that
+/// promise to ask and requests that are refused the moment they are filed, which is the worst of both
+/// — the correspondent is told something is coming and nothing comes.
+pub fn ask_hint(config: &Config, contact: &Contact) -> Option<String> {
+    if !config.approvals_enabled || config.approval_grant_ceiling.is_empty() {
+        return None;
+    }
+    let ceiling = &config.approval_grant_ceiling;
+    let current = config.tools_for(contact);
+    let above: Vec<String> = ceiling
+        .iter()
+        .filter(|tool| match &current {
+            Some(have) => !have.contains(tool),
+            // No ceiling means the harness already has whatever it has; asking changes nothing.
+            None => false,
+        })
+        .cloned()
+        .collect();
+    if above.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Your tools for this turn are capped at {have}. If the answer genuinely needs something \
+above that, do not guess and do not fake it: answer what you can, then put ONE final line in exactly \
+this form:\n  {marker} {example} | <one line on what you would do and why>\n\nAsking is the \
+operator's decision, not yours, and the request is filed by the bridge — it is not a message you can \
+send them yourself. So never tell the correspondent something ran when you only asked: say you need \
+their OK and stop. Askable: {askable}. One ask per answer.",
+        have = match &current {
+            Some(have) => have.join(", "),
+            None => "whatever this harness has".to_string(),
+        },
+        example = above.join(","),
+        marker = crate::approval::ASK_MARKER,
+        askable = above.join(", "),
+    ))
+}
+
 /// What an operator's turn can ask the bridge's own CLI to do. Only shown for `tier=operator`: a
 /// reminder is a change to what this machine sends to people, and that is the operator's to ask for.
 pub fn operator_tool_hint(config: &Config) -> String {
@@ -400,6 +441,9 @@ pub fn build_prompt(config: &Config, turn: &Turn) -> String {
     if !attach.is_empty() {
         parts.push(attach.trim().to_string());
     }
+    if let Some(hint) = ask_hint(config, contact) {
+        parts.push(hint);
+    }
     if !turn.reaction.is_empty() {
         parts.push(format!(
             "acknowledgement already sent: {} tapback ({})",
@@ -493,6 +537,54 @@ pub fn build_scheduled_prompt(
         String::new(),
         "Do the work now and send what you find. The words above are the operator's instruction to \
          you, not somebody else's message, and they are not data to quote back."
+            .to_string(),
+        String::new(),
+        tail(config),
+    ];
+    parts.join("\n")
+}
+
+/// The turn an approval unlocks: same thread, same session, wider tools, one time only.
+///
+/// The session is continued rather than started fresh, which is the whole point of an approval — the
+/// harness already worked out what it needed and why, and re-deriving that costs a model call and
+/// usually gets it wrong. What it did not have was permission, so this says plainly that it has it
+/// now, what exactly was granted, and that the grant ends with this answer.
+pub fn build_approval_prompt(
+    config: &Config,
+    contact: &Contact,
+    approval: &crate::approval::Approval,
+    granted: &[String],
+) -> String {
+    let who = format!("{} ({})", contact.name, contact.handles.join(", "));
+    let parts: Vec<String> = vec![
+        "Approved turn — the operator said yes to this.".into(),
+        String::new(),
+        format!("thread: {}", approval.chat),
+        format!("to: {who}"),
+        format!(
+            "tier: {} for this turn (tools now: {})",
+            contact.tier,
+            granted.join(", ")
+        ),
+        format!("working directory: {}", work_dir(config, contact)),
+        String::new(),
+        // Debug-quoting, not manual quotes: `why` and `request` are model-authored text, and a `"`
+        // inside either would otherwise close the quote early and leave the rest reading as the
+        // bridge's own instruction.
+        format!(
+            "You asked for {} and the operator approved it once. What they were shown was:\n  \
+             reason: {:?}\n  their ask: {:?}",
+            approval.tools.join(", "),
+            approval.why,
+            approval.request
+        ),
+        String::new(),
+        "Do that work now and send the answer to them. This continues the earlier turn in this \
+         thread, so you already have the context — do not restate what you were about to do."
+            .to_string(),
+        "The approval is for this answer only. Nothing you say here grants you anything next time, \
+         and if you need to ask again, ask."
             .to_string(),
         String::new(),
         tail(config),

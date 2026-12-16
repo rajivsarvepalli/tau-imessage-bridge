@@ -155,13 +155,25 @@ Sections, with defaults:
 | `reply.typing_indicator`, `reply.typing_interval_seconds` | `false`, `2.5` | Messages' own three-dot bubble; pulses the composer, so it takes focus for a moment |
 | `media.outbound` | `true` | let an answer bring a file with it. The path must be inside that thread's workspace |
 | `media.max_per_turn` | `2` | how many files one answer may attach (1–5) |
-| `limits.max_replies_per_hour` | `40` | per thread || `limits.takeover_pause_minutes` | `20` | how long a hand-written reply silences the thread |
+| `limits.max_replies_per_hour` | `40` | per thread |
+| `limits.min_seconds_between_turns` | `3` | the gap a thread waits between turns |
+| `limits.takeover_pause_minutes` | `20` | how long a hand-written reply silences the thread |
 | `limits.pause_operator_thread` | `false` | your own outbound text usually means another device, not a handoff |
 | `logging.dir` | `$TMPDIR/iMessageBridge/logs` | JSONL, rolled and pruned by the daemon itself; scratch by default because a log is not a record |
 | `logging.state_dir` | `~/Library/Application Support/iMessageBridge/state` | one JSON file: watermarks, pauses, retry queue. Never reclaimed — losing it re-sends old answers |
 | `logging.level` | `info` | `error`, `warn`, `info`, `debug`; filtered where the line is written |
 | `logging.max_mb` | `2` | roll `bridge.jsonl` aside once it passes this. `0` never rolls |
 | `logging.keep_days`, `logging.keep_files` | `7`, `2` | delete rolled copies older than 7 days, and never keep more than 2 — so the log is a few MB, not gigabytes |
+| `task.concurrency` | `2` | how many threads may be answering at once; `1` is the old serial loop |
+| `task.update_minutes`, `task.max_updates` | `120`, `6` | how often a long turn says "still working", and how many times |
+| `task.max_scheduled` | `25` | how many scheduled sends may be pending |
+| `task.stop_words` | `stop`, `cancel`, … | the whole-message phrases that call a running task off (operator only) |
+| `groups` | `[]` | group threads it may speak in, each with `chat_guids` and the words it answers to |
+| `approvals.enabled` | `false` | let a turn ask the operator for a tool its tier does not have |
+| `approvals.grant` | `[]` | the only tool names an approval may ever add. Must be non-empty when enabled |
+| `approvals.expire_seconds` | `1800` | how long the operator has to answer |
+| `approvals.max_open`, `max_per_contact` | `5`, `2` | caps on the queue, so asks cannot pile up |
+| `approvals.denied_text`, `expired_text`, `asking_text` | see `config.example.json` | what the requester is told, in the bridge's own words rather than a model's |
 | `helpers.applescript_dir`, `helpers.reaction_binary`, `helpers.osascript`, `helpers.app_bundle` | beside the install | what to run for sends and reactions |
 | `heartbeat_minutes` | `15` | a quiet log and a stuck daemon must not look the same |
 
@@ -394,6 +406,75 @@ it in the session would mix a throwaway classification into the real history. An
 answers that is not clearly one of the six is treated as no answer, and the regex read is used
 instead — a hedged reaction is worse than a fallback.
 
+## Approvals
+
+A tier is a wall. A `limited` contact's turn has `read` and `search`, cannot build anything, and the
+only way past the ceiling is editing `config.json` and restarting — which turns a conversation into a
+deploy. Approvals are the other door: the harness can say *I need `bash` to answer this properly*, the
+bridge carries that to the operator's own thread, and the operator answers it by text.
+
+```json
+"approvals": {"enabled": true, "grant": ["bash"], "expire_seconds": 1800}
+```
+
+Off by default. `grant` names the tool an operator may ever approve, and is required to be non-empty
+when the feature is on — an approval that could grant nothing is a bug waiting to be mistaken for a
+silent bridge.
+
+What it looks like, in the operator's thread:
+
+```
+4f2a1b — Dana asks for bash
+says: "run cargo test to see what fails"
+they wrote: "can you rebuild the site?"
+Reply ok 4f2a1b to allow it once, or no 4f2a1b to refuse. It lapses in 28m.
+```
+
+`ok 4f2a1b`, or `ok` when one is waiting, or `bridge approve 4f2a1b` at a keyboard. `no`, `deny`,
+`deny all`, and `approvals` to list what is waiting. `bridge status` shows what the bridge is blocked
+on, because an unanswered approval is the one reason a thread can go quiet with nothing running.
+
+**One approval widens one turn.** The harness's answer carries a marker line — `ASK bash | why` —
+which the bridge strips before anything is delivered and turns into a request. When it is granted, the
+asking thread gets a *new turn* that continues the same session with a wider `--tools` list, so the
+model does the work it had already worked out how to do. The next message runs under the tier again. A
+grant that outlived its turn would be a tier change by text message, and the tiers are the part of this
+bridge that is actually enforced.
+
+**The config, not the operator, is the outer wall.** An ask for anything outside `approvals.grant` is
+refused when it is filed and never reaches a phone, so the operator cannot be talked into a capability
+the file does not name. The check is done twice: at the ask, and again at delivery — if `grant` shrank
+between the two, the approval is denied as `ask_stale` rather than run under a wider list than the one
+somebody read.
+
+**Nobody but the operator can answer, and only in their own thread.** A `yes` is an inbound message from
+a `tier=operator` contact in the operator's thread; the same words in the asking thread, or in a group
+the operator happens to be in, are ordinary text. That is what makes a forwarded screenshot of a
+request worth nothing to the person who forwarded it.
+
+**A request asks a human, so a model cannot invent one.** The `ASK` line is a marker the harness
+emits, and the prompt contract that teaches it only appears when the tier is genuinely capped below
+what `grant` allows — a model offered a door to a wall writes answers that promise to ask. The reason
+and the original message are quoted into the notification with their newlines folded, because a
+`why` that carried `
+Approved. Reply ok…` would otherwise read, on the operator's screen, exactly
+like the bridge's own lines.
+
+While the operator decides, the requester is told one fixed sentence (`asking_text`) rather than left
+with a read receipt and nothing else. The approval confirmation, the refusal and the lapse notice are
+all fixed text too, for the same reason: a model asked to explain a refusal will pad it out, apologise,
+or suggest a way round it.
+
+An approval is a turn, so everything else about the thread still applies: the concurrency slots, the
+per-thread pause, the hourly reply budget, the minimum gap between turns, the stop word, the rate
+limits and the rewrite pass. A request the operator ignores *lapses* and says so to whoever asked —
+`The operator said no to that, so I did not do it.` for a refusal, and a separate sentence for a lapse,
+because the two mean different things to the person waiting.
+
+Three or four of these a day is a working feature; three hundred is a bug in whoever is writing them,
+so the queue is capped: `max_open` (5) overall, `max_per_contact` (2) per person, and an identical
+repeated ask merges into the one already waiting rather than pinging the operator again.
+
 ## Groups
 
 The bridge ignores group threads by default, and answers in one only when it has been allowlisted
@@ -497,6 +578,7 @@ bridge send <chat-or-handle> <text…> [--file path]
 bridge schedule <when> <words…> [--ask] [--contact C] [--every daily]
 bridge schedules | unschedule <id|all>
 bridge chats --groups              # group threads and their guids
+bridge approvals | approve <id> | deny <id|all>
 bridge workspace [--prune N [--yes]]  thread directories: sizes, ages, clearing the stale ones
 bridge react <chat> <tapback> [--match text] [--list]
 bridge pause|resume [--chat C] [--seconds N]
@@ -539,7 +621,7 @@ let bridge = Bridge::with_wiring(
 
 `send::Delivery` covers outbound text, tapbacks, the typing pulse and the Automation check, so a
 test — or a different transport — can record instead of sending. `agent::Harness` covers the model
-call. The suite is built entirely on those two: 567 tests, no Messages, no model, no network, and an
+call. The suite is built entirely on those two: 674 tests, no Messages, no model, no network, and an
 `IBRIDGE_TEST_GUARD` that makes any accidental spawn fail in milliseconds instead of an hour later.
 
 ## Updating
@@ -587,11 +669,11 @@ Your Messages history is untouched: the bridge never wrote to it.
 ## Layout
 
 ```
-src/            config, db, state, agent, react, send, media, schedule, workspace, grant, probe, doctor, daemon, cli
+src/            config, db, state, agent, approval, react, send, media, schedule, workspace, grant, probe, doctor, daemon, cli
 native/         ibreact.swift (tapbacks via Accessibility), ibridge_main.swift (bundle launcher)
 applescript/    send.applescript, attach.applescript, open.applescript
 rules/          operator.example.md — the system prompt, written by you
-tests/          567 tests: fakes for chat.db, the harness and Messages
+tests/          674 tests: fakes for chat.db, the harness and Messages
 scripts/        install.sh, uninstall.sh, build-react.sh, test.sh
 ```
 

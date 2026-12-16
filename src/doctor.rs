@@ -192,6 +192,68 @@ pub fn check_groups(config: &Config) -> Check {
     }
 }
 
+/// Are approvals switched on, and would they actually work?
+///
+/// Three ways this feature ends up silently inert, all of them a config mistake rather than a bug:
+/// on with nothing grantable, on with nobody to ask, or a tier ceiling that already includes every
+/// grantable name so no ask is ever worth filing.
+pub fn check_approvals(config: &Config) -> Check {
+    if !config.approvals_enabled {
+        return Check::new(
+            "approvals",
+            true,
+            "off (a turn cannot ask for a wider tool list)".to_string(),
+        );
+    }
+    if config.approval_grant_ceiling.is_empty() {
+        return Check::new(
+            "approvals",
+            false,
+            "on, but approvals.grant names no tool, so every ask is refused".to_string(),
+        )
+        .with_fix("approvals.grant: [\"bash\"] names what an operator may approve");
+    }
+    let Some(operator) = config.operator_contact() else {
+        return Check::new(
+            "approvals",
+            false,
+            "on, but no operator contact to ask".to_string(),
+        )
+        .with_fix("add a contact with \"tier\": \"operator\"");
+    };
+    // A ceiling that already allows everything grantable means the feature is configured on and can
+    // never be used — worth saying, because the operator will otherwise wait for asks that never come.
+    let useless: Vec<String> = config
+        .contacts
+        .iter()
+        .filter(|contact| contact.enabled && contact.tier != "operator")
+        .filter(|contact| match config.tools_for(contact) {
+            // No ceiling at all: the harness already has everything.
+            None => true,
+            Some(have) => config
+                .approval_grant_ceiling
+                .iter()
+                .all(|tool| have.contains(tool)),
+        })
+        .map(|contact| contact.name.clone())
+        .collect();
+    let state = crate::state::State::open(&config.state_path(false), false);
+    let open = state.open_approvals();
+    let mut detail = format!(
+        "on, may grant {}; {} open request(s); asks go to {}",
+        config.approval_grant_ceiling.join(", "),
+        open.len(),
+        operator.name
+    );
+    if !useless.is_empty() {
+        detail.push_str(&format!(
+            "; {} already allowlisted every grantable tool, so a turn there has nothing to ask for",
+            useless.join(", ")
+        ));
+    }
+    Check::new("approvals", true, detail)
+}
+
 pub fn check_rules(config: &Config) -> Check {
     match std::fs::read_to_string(&config.rules_file) {
         Ok(body) => Check::new(
@@ -459,6 +521,7 @@ pub fn run(
         check_allowlist(config),
         check_database(config),
         check_groups(config),
+        check_approvals(config),
         check_rules(config),
         check_binary(config, harness),
         check_work_root(config),

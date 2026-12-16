@@ -182,6 +182,24 @@ pub enum Command {
         /// The id from `bridge schedules`, or `all`.
         id: String,
     },
+    /// Capability requests a turn has raised, waiting on the operator or settled.
+    Approvals {
+        /// Include the ones already answered, denied or lapsed.
+        #[arg(long = "all")]
+        all: bool,
+        #[arg(long = "json")]
+        json: bool,
+    },
+    /// Grant a capability request: the thread gets one turn with the tools it asked for.
+    Approve {
+        /// The id from `bridge approvals`, or an unambiguous prefix.
+        id: String,
+    },
+    /// Refuse a capability request, or every open one with `all`.
+    Deny {
+        /// The id from `bridge approvals`, or `all`.
+        id: String,
+    },
     /// Paths the bridge uses, for scripts and bug reports.
     Where,
     /// The per-thread working directories: what is in them and how big they are.
@@ -385,6 +403,9 @@ fn dispatch(config: Config, command: Command, harness: &dyn Harness) -> Result<i
         Command::Schedule(options) => cmd_schedule(config, options),
         Command::Schedules { json } => cmd_schedules(config, json),
         Command::Unschedule { id } => cmd_unschedule(config, id),
+        Command::Approvals { all, json } => cmd_approvals(config, all, json),
+        Command::Approve { id } => cmd_decide(config, &id, true),
+        Command::Deny { id } => cmd_decide(config, &id, false),
         Command::Where => cmd_where(config),
         Command::Workspace { prune, yes, json } => cmd_workspace(config, prune, yes, json),
         Command::Identity { app } => cmd_identity(config, app),
@@ -601,6 +622,24 @@ fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
                 })
             })
             .collect::<Vec<_>>(),
+        "approvals_enabled": config.approvals_enabled,
+        "approvals": state
+            .data
+            .approvals
+            .iter()
+            .filter(|row| {
+                row.status == crate::approval::Status::Open
+                    || row.status == crate::approval::Status::Approved
+            })
+            .map(|row| {
+                json!({
+                    "id": row.id, "contact": row.contact, "chat": row.chat,
+                    "group": row.group, "tools": row.tools, "why": row.why,
+                    "status": row.status.label(), "asked": row.asked,
+                    "expires": row.expires,
+                })
+            })
+            .collect::<Vec<_>>(),
     });
     if as_json {
         println!(
@@ -736,6 +775,34 @@ fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
                     .to_uppercase(),
             );
         }
+    }
+    // What the bridge is waiting on, in the place somebody looks when it seems to have stalled: an
+    // unanswered approval is the one reason a thread can go quiet with nothing running.
+    let waiting: Vec<crate::approval::Approval> = state.open_approvals();
+    let approved = state.approved_approvals();
+    if !waiting.is_empty() || !approved.is_empty() {
+        println!(
+            "approvals:    {} waiting, {} approved{}",
+            waiting.len(),
+            approved.len(),
+            if config.approvals_enabled {
+                String::new()
+            } else {
+                " (approvals are off)".to_string()
+            }
+        );
+        for row in waiting.iter().take(5) {
+            println!(
+                "                {:<8} {:<14} {} — {}",
+                row.id,
+                clip(&row.tools.join(","), 14),
+                clip(&row.contact, 18),
+                clip(&row.why, 60)
+            );
+        }
+        println!(
+            "                `bridge approvals` lists them; `bridge approve <id>` grants one turn."
+        );
     }
     println!("watermark:    {}", state.global_watermark());
     println!(
@@ -1140,7 +1207,7 @@ fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> 
         None => contact.name.clone(),
     };
     let entry = schedule::Entry {
-        id: schedule::entry_id(&guid, at, &words),
+        id: schedule::entry_id(&guid, at, &words, &repeats, ask),
         chat: guid.clone(),
         handle: handle.clone(),
         contact: label,
@@ -1161,8 +1228,24 @@ fn cmd_schedule(config: Config, options: ScheduleOptions) -> Result<i32, Error> 
         );
         return Ok(EXIT_CONFIG);
     }
+    // The same reminder twice is one reminder. Matching on the id alone would only catch two calls in
+    // the same second — the id hashes the time to the second — so the same words said again a moment
+    // later stored a second send for the same minute, and the operator got the text twice.
     if let Some(existing) = state.data.schedules.iter().find(|item| {
-        item.id == entry.id && (item.text == entry.text || item.prompt == entry.prompt)
+        // `what_it_sends` rather than comparing both fields: a text row and an ask row both have an
+        // empty one, so `item.prompt == entry.prompt` is true for any two texts and "call the
+        // dentist" would be swallowed as a duplicate of "standup".
+        let same_words = item.is_ask() == entry.is_ask()
+            && (if item.is_ask() {
+                item.prompt == entry.prompt
+            } else {
+                item.text == entry.text
+            });
+        item.id == entry.id
+            || (item.chat == entry.chat
+                && same_words
+                && item.repeats == entry.repeats
+                && (item.at - entry.at).abs() < 60.0)
     }) {
         println!(
             "already scheduled: {} {} to {} (id {})",
@@ -1279,6 +1362,185 @@ fn cmd_schedules(config: Config, json: bool) -> Result<i32, Error> {
 }
 
 /// Cancel one scheduled send, or every one.
+/// What is waiting for a yes, and what was recently answered.
+fn cmd_approvals(config: Config, all: bool, json: bool) -> Result<i32, Error> {
+    let state = state::State::open(&state_path(&config, false), false);
+    let mut rows: Vec<crate::approval::Approval> = state
+        .data
+        .approvals
+        .iter()
+        .filter(|row| all || row.status == crate::approval::Status::Open)
+        .cloned()
+        .collect();
+    rows.sort_by(|a, b| {
+        b.asked
+            .partial_cmp(&a.asked)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    if json {
+        let rows: Vec<Value> = rows
+            .iter()
+            .map(|row| {
+                json!({
+                    "id": row.id, "chat": row.chat, "handle": row.handle,
+                    "contact": row.contact, "group": row.group,
+                    "tools": row.tools, "why": row.why, "request": row.request,
+                    "asked": row.asked, "expires": row.expires,
+                    "status": row.status.label(), "decided": row.decided, "by": row.by,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            json!({"approvals": rows, "enabled": config.approvals_enabled})
+        );
+        return Ok(0);
+    }
+    if !config.approvals_enabled {
+        println!(
+            "approvals are off (approvals.enabled is false), so nothing can be asked or granted."
+        );
+        println!(
+            "Set approvals.enabled and name approvals.grant in {}",
+            config.path
+        );
+    }
+    if rows.is_empty() {
+        println!(
+            "{}",
+            if all {
+                "No approvals on record."
+            } else {
+                "Nothing is waiting for approval."
+            }
+        );
+        return Ok(0);
+    }
+    println!(
+        "{:<8} {:<10} {:<14} {:<22} why",
+        "id", "state", "tools", "who"
+    );
+    for row in &rows {
+        let who = if row.group.is_empty() {
+            row.contact.clone()
+        } else {
+            format!("{} in {}", row.contact, row.group)
+        };
+        println!(
+            "{:<8} {:<10} {:<14} {:<22} {}",
+            row.id,
+            row.status.label(),
+            clip(&row.tools.join(","), 14),
+            clip(&who, 22),
+            clip(&row.why, 60)
+        );
+    }
+    let open = rows
+        .iter()
+        .filter(|row| row.status == crate::approval::Status::Open)
+        .count();
+    if open > 0 {
+        println!(
+            "\n{} waiting. `bridge approve <id>` grants one turn; `bridge deny <id>` refuses.",
+            open
+        );
+    }
+    Ok(0)
+}
+
+/// Say yes or no from the machine. The loop delivers the widened turn on its next poll — a grant is
+/// written to state, never run here, so there is one writer of the retry queue and one order to it.
+fn cmd_decide(config: Config, id: &str, approve: bool) -> Result<i32, Error> {
+    let mut state = state::State::open(&state_path(&config, false), false);
+    let wanted = id.trim().to_lowercase();
+    if wanted == "all" && !approve {
+        let open = state.open_approvals();
+        if open.is_empty() {
+            println!("Nothing is waiting for approval.");
+            return Ok(0);
+        }
+        for row in &open {
+            state.decide_approval(
+                &row.id,
+                crate::approval::Status::Denied,
+                "bridge deny all",
+                crate::paths::now(),
+            );
+        }
+        println!("Denied {} open request(s).", open.len());
+        state.save()?;
+        return Ok(0);
+    }
+    if wanted == "all" {
+        eprintln!(
+            "approving everything at once is not a thing: a yes here grants tools to a specific \
+             thread for one turn. `bridge approvals` lists them."
+        );
+        return Ok(EXIT_CONFIG);
+    }
+    let mut hits: Vec<crate::approval::Approval> = state
+        .open_approvals()
+        .into_iter()
+        .filter(|row| row.id.starts_with(wanted.as_str()))
+        .collect();
+    match hits.len() {
+        0 => {
+            eprintln!(
+                "No open request {:?}. `bridge approvals` lists what is waiting; `bridge approvals \
+                 --all` includes the ones already answered.",
+                id
+            );
+            Ok(EXIT_CONFIG)
+        }
+        1 => {
+            let row = hits.remove(0);
+            let status = if approve {
+                crate::approval::Status::Approved
+            } else {
+                crate::approval::Status::Denied
+            };
+            let by = format!("bridge {}", if approve { "approve" } else { "deny" });
+            let Some(row) = state.decide_approval(&row.id, status, &by, crate::paths::now()) else {
+                eprintln!(
+                    "{} was answered in the last moment and is not open.",
+                    row.id
+                );
+                return Ok(EXIT_CONFIG);
+            };
+            state.save()?;
+            if approve {
+                println!(
+                    "Approved {}: {} may use {} for one turn in {}.",
+                    row.id,
+                    row.contact,
+                    row.tools.join(", "),
+                    if row.group.is_empty() {
+                        row.chat.clone()
+                    } else {
+                        row.group.clone()
+                    }
+                );
+                println!("The loop runs it on its next poll.");
+            } else {
+                println!("Denied {}: {} will be told.", row.id, row.contact);
+            }
+            Ok(0)
+        }
+        many => {
+            eprintln!(
+                "{:?} matches {} open requests — use a longer id:\n{}",
+                id,
+                many,
+                hits.iter()
+                    .map(|row| format!("  {} {} [{}]", row.id, row.tools.join(","), row.contact))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            );
+            Ok(EXIT_CONFIG)
+        }
+    }
+}
+
 fn cmd_unschedule(config: Config, id: String) -> Result<i32, Error> {
     let mut state = state::State::open(&state_path(&config, false), false);
     let wanted = id.trim().to_lowercase();
@@ -1731,14 +1993,7 @@ fn last_digits(text: &str, count: usize) -> String {
 }
 
 fn state_path(config: &Config, rehearsal: bool) -> String {
-    Path::new(&config.state_dir)
-        .join(if rehearsal {
-            "dry-run.json"
-        } else {
-            "state.json"
-        })
-        .to_string_lossy()
-        .into_owned()
+    config.state_path(rehearsal)
 }
 
 fn pid_path(config: &Config, rehearsal: bool) -> String {

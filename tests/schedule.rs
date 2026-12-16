@@ -202,14 +202,35 @@ fn due_means_the_time_has_arrived() {
 
 #[test]
 fn ids_are_short_stable_and_distinct() {
-    let a = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup");
-    let same = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup");
-    let later = schedule::entry_id("iMessage;-;+1", 1_800_000_001.0, "standup");
-    let other = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "lunch");
+    let a = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup", "", false);
+    let same = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup", "", false);
+    let later = schedule::entry_id("iMessage;-;+1", 1_800_000_001.0, "standup", "", false);
+    let other = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "lunch", "", false);
     assert_eq!(a, same, "the same schedule typed twice is the same id");
     assert_eq!(a.len(), 6, "{a}");
     assert_ne!(a, later);
     assert_ne!(a, other);
+}
+
+#[test]
+fn a_recurring_reminder_is_not_the_same_id_as_a_one_off() {
+    // "standup at 7" once and "standup at 7 every day" share a first occurrence and every other byte.
+    // Hashing the repeat in is what stops the second `bridge schedule` call calling the recurring
+    // entry a duplicate and quietly dropping the agreement.
+    let once = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup", "", false);
+    let daily = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup", "daily", false);
+    let weekly = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup", "weekly", false);
+    let ask = schedule::entry_id("iMessage;-;+1", 1_800_000_000.0, "standup", "", true);
+    assert_ne!(
+        once, ask,
+        "sending words and asking a question are different agreements"
+    );
+    assert_ne!(once, daily);
+    assert_ne!(daily, weekly);
+    // And through the constructor, which is what the CLI and the daemon both use.
+    let a = imessage_bridge::schedule::Entry::new("c", "+1", "Me", 1.0, "standup", false, "daily");
+    let b = imessage_bridge::schedule::Entry::new("c", "+1", "Me", 1.0, "standup", false, "");
+    assert_ne!(a.id, b.id, "Entry::new dropped the repeat from the id");
 }
 
 #[test]
