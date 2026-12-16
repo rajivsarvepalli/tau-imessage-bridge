@@ -80,6 +80,11 @@
     "stopped_text": "Stopped. Nothing else is coming on that one."
   },
 
+  "media": {
+    "outbound": true,
+    "max_per_turn": 2
+  },
+
   "limits": {
     "max_replies_per_hour": 40,
     "min_seconds_between_turns": 3,

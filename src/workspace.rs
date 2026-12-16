@@ -11,7 +11,7 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::config::Config;
+use crate::config::{Config, Contact};
 use crate::paths;
 
 /// One thread's directory under the work root.
@@ -192,6 +192,60 @@ pub fn prune(config: &Config, days: f64, dry_run: bool) -> Pruned {
         }
     }
     report
+}
+
+/// A file the bridge may hand to Messages, or why not.
+///
+/// The boundary is the thread's own workspace. An attachment is a channel *out* of the machine, so
+/// the only files that may go down it are ones the bridge or its task put there: `/etc/passwd`,
+/// `~/.ssh/id_ed25519` and another correspondent's report are refused by one rule, and that rule is
+/// a path check rather than a sentence in a prompt. Symlinks are resolved before the comparison, so
+/// a link planted inside the workspace that points at the home directory does not smuggle anything.
+pub fn sendable(config: &Config, contact: &Contact, path: &str) -> Result<PathBuf, String> {
+    let raw = path.trim();
+    if raw.is_empty() {
+        return Err("no path".to_string());
+    }
+    let root = Path::new(&config.work_root).join(config.workspace_key(contact));
+    if !root.is_dir() {
+        return Err(format!(
+            "this thread has no workspace yet at {}",
+            root.display()
+        ));
+    }
+    // A relative path is relative to the workspace, which is where the model was told it is.
+    let candidate = if raw.starts_with('/') {
+        std::path::PathBuf::from(raw)
+    } else {
+        root.join(raw)
+    };
+    let real = candidate
+        .canonicalize()
+        .map_err(|_| format!("no such file: {raw}"))?;
+    let root_real = root.canonicalize().map_err(|exc| exc.to_string())?;
+    if !real.starts_with(&root_real) {
+        return Err(format!(
+            "{} is outside this thread's workspace ({})",
+            real.display(),
+            root_real.display()
+        ));
+    }
+    let meta = std::fs::metadata(&real).map_err(|exc| exc.to_string())?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a file", real.display()));
+    }
+    if meta.len() == 0 {
+        return Err(format!("{} is empty", real.display()));
+    }
+    if meta.len() > config.max_attachment_bytes.max(0) as u64 {
+        return Err(format!(
+            "{} is {} MB, over the {} MB cap",
+            real.display(),
+            (meta.len() as f64 / 1024.0 / 1024.0 * 10.0).round() / 10.0,
+            (config.max_attachment_bytes / (1024 * 1024)).max(0),
+        ));
+    }
+    Ok(real)
 }
 
 /// Total bytes under the work root, for `bridge where` and the space line in `doctor`.

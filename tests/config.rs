@@ -601,3 +601,38 @@ fn a_level_of_debug_widens_and_zero_switches_rolling_off() {
     assert_eq!(f.config.log_max_bytes, 0, "0 means never roll on size");
     assert_eq!(f.config.log_keep_files, 6);
 }
+
+// -- sending files back ---------------------------------------------------
+
+#[test]
+fn files_may_come_back_with_an_answer_and_two_is_the_cap() {
+    let f = fixture(json!({}));
+    assert!(
+        f.config.outbound_files,
+        "on by default: the guard is the workspace rule, not the switch"
+    );
+    assert_eq!(f.config.max_outbound_files, 2);
+    let off = fixture(json!({"media": {"outbound": false}}));
+    assert!(!off.config.outbound_files);
+    let three = fixture(json!({"media": {"max_per_turn": 3}}));
+    assert_eq!(three.config.max_outbound_files, 3);
+}
+
+#[test]
+fn the_file_cap_is_clamped_to_something_sane() {
+    for (configured, expected) in [
+        (json!(0), 1usize),
+        (json!(1), 1),
+        (json!(4), 4),
+        (json!(99), 5),
+    ] {
+        let f = fixture(json!({"media": {"max_per_turn": configured}}));
+        assert_eq!(f.config.max_outbound_files, expected, "{configured}");
+    }
+}
+
+#[test]
+fn an_attachment_is_bounded_by_the_same_size_cap_as_an_inbound_one() {
+    let f = fixture(json!({"limits": {"max_attachment_mb": 3}}));
+    assert_eq!(f.config.max_attachment_bytes, 3 * 1024 * 1024);
+}

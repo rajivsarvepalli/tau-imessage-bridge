@@ -340,3 +340,72 @@ fn raising_a_thread_needs_a_handle() {
     assert_eq!(outcome.detail, "no handle to focus");
     assert!(runner.calls().is_empty());
 }
+
+// -- sending a file -------------------------------------------------------
+
+#[test]
+fn an_attachment_is_sent_the_way_messages_expects() {
+    let dir = TempDir::new("attach");
+    let runner = Scripted::answering("chat:iMessage;-;+15551234567");
+    let messenger = messenger(&dir, Arc::clone(&runner));
+    let outcome = messenger.send_file(
+        "iMessage;-;+15551234567",
+        "/tmp/work/1555/chart.png",
+        "+15551234567",
+        120.0,
+    );
+    assert!(outcome.ok, "{}", outcome.detail);
+    assert_eq!(outcome.detail, "chat:iMessage;-;+15551234567");
+    let argv = runner.last();
+    assert_eq!(argv[0], dir.join("osascript").to_string_lossy());
+    assert!(
+        argv[1].ends_with("attach.applescript"),
+        "a file goes through its own script: {argv:?}"
+    );
+    assert_eq!(argv[2], "iMessage;-;+15551234567");
+    assert_eq!(
+        argv[3], "/tmp/work/1555/chart.png",
+        "the path is an argument, not a temp file"
+    );
+    assert_eq!(argv[4], "+15551234567");
+}
+
+#[test]
+fn an_attachment_failure_is_explained_not_swallowed() {
+    let dir = TempDir::new("attach-fail");
+    let runner = Scripted::failing(1, "\n-1743\n");
+    let messenger = messenger(&dir, Arc::clone(&runner));
+    let outcome = messenger.send_file("chat", "/tmp/a.png", "+1", 60.0);
+    assert!(!outcome.ok);
+    assert!(outcome.detail.contains("Automation"), "{}", outcome.detail);
+}
+
+#[test]
+fn an_empty_path_is_nothing_to_attach() {
+    let dir = TempDir::new("attach-empty");
+    let runner = Scripted::answering("x");
+    let messenger = messenger(&dir, Arc::clone(&runner));
+    let outcome = messenger.send_file("chat", "   ", "+1", 60.0);
+    assert!(!outcome.ok);
+    assert_eq!(outcome.detail, "nothing to attach");
+    assert!(runner.calls().is_empty(), "it ran osascript anyway");
+}
+
+#[test]
+fn a_missing_attach_script_is_reported() {
+    let dir = TempDir::new("attach-noscript");
+    let runner = Scripted::answering("x");
+    let messenger = imessage_bridge::send::Messenger::with_runner(
+        dir.join("no-applescript").to_string_lossy(),
+        dir.join("ibreact").to_string_lossy(),
+        "/usr/bin/true".to_string(),
+        runner,
+    );
+    let outcome = messenger.send_file("chat", "/tmp/a.png", "+1", 60.0);
+    assert!(!outcome.ok);
+    assert!(
+        outcome.detail.contains("attach.applescript"),
+        "{}",
+        outcome.detail
+    );
+}

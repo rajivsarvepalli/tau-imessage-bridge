@@ -340,9 +340,15 @@ fn the_test_script_forbids_reaching_the_machine() {
 
 // -- AppleScript ----------------------------------------------------------
 
-const NEEDED: [(&str, &[&str]); 2] = [
+const NEEDED: [(&str, &[&str]); 3] = [
     (
         "applescript/send.applescript",
+        &["send", "chat", "participant", "handle"],
+    ),
+    (
+        // A file goes out the same way a text does: `send`'s direct parameter takes either. There is
+        // no "attach" verb in the dictionary, which is why this script is not `send attachment …`.
+        "applescript/attach.applescript",
         &["send", "chat", "participant", "handle"],
     ),
     ("applescript/open.applescript", &["chat", "name"]),
@@ -394,7 +400,7 @@ fn terms_that_look_right_but_are_not_stay_out() {
 }
 
 #[test]
-fn the_two_scripts_still_compile() {
+fn the_scripts_still_compile() {
     if !have("osacompile") {
         eprintln!("skipped: no osacompile");
         return;

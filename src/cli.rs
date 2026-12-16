@@ -125,6 +125,9 @@ pub enum Command {
         /// Chat guid to use when target is a handle.
         #[arg(long = "chat", default_value = "")]
         chat: String,
+        /// Attach a file, repeatable. Sent after the text.
+        #[arg(long = "file")]
+        file: Vec<String>,
     },
     /// Put a tapback on a message.
     React {
@@ -309,7 +312,12 @@ fn dispatch(config: Config, command: Command, harness: &dyn Harness) -> Result<i
             fresh,
             show_prompt,
         } => cmd_ask(config, text, contact, fresh, show_prompt, harness),
-        Command::Send { target, text, chat } => cmd_send(config, target, text, chat),
+        Command::Send {
+            target,
+            text,
+            chat,
+            file,
+        } => cmd_send(config, target, text, chat, file),
         Command::React {
             target,
             tapback,
@@ -1082,25 +1090,69 @@ fn cmd_ask(
     Ok(if ok { 0 } else { 1 })
 }
 
-fn cmd_send(config: Config, target: String, text: Vec<String>, chat: String) -> Result<i32, Error> {
+fn cmd_send(
+    config: Config,
+    target: String,
+    text: Vec<String>,
+    chat: String,
+    file: Vec<String>,
+) -> Result<i32, Error> {
     let body = text.join(" ");
+    if body.trim().is_empty() && file.is_empty() {
+        eprintln!("nothing to send: give a message, or --file something to attach");
+        return Ok(EXIT_CONFIG);
+    }
     let (guid, handle) = split_target(&config, &target, &chat)?;
     let messenger = send::Messenger::from_config(&config);
-    let outcome = messenger.send_text(&guid, &body, &handle, 60.0);
-    println!(
-        "{}",
-        if outcome.ok {
-            format!("sent via {}", outcome.detail)
-        } else {
-            format!("failed: {}", outcome.detail)
+    // A file with no text is a legitimate send — "here, the photo" — and attempting to send an empty
+    // message first would report a failure nobody asked about.
+    let mut code = 0;
+    if !body.trim().is_empty() {
+        let outcome = messenger.send_text(&guid, &body, &handle, 60.0);
+        println!(
+            "{}",
+            if outcome.ok {
+                format!("sent via {}", outcome.detail)
+            } else {
+                format!("failed: {}", outcome.detail)
+            }
+        );
+        if outcome.ok && !(guid.is_empty() && handle.is_empty()) {
+            let mut state = state::State::open(&state_path(&config, false), false);
+            state.note_send(if guid.is_empty() { &handle } else { &guid }, &body);
+            state.save()?;
         }
-    );
-    if outcome.ok && !(guid.is_empty() && handle.is_empty()) {
-        let mut state = state::State::open(&state_path(&config, false), false);
-        state.note_send(if guid.is_empty() { &handle } else { &guid }, &body);
-        state.save()?;
+        code = if outcome.ok { 0 } else { 1 };
     }
-    Ok(if outcome.ok { 0 } else { 1 })
+    // Manual attachments skip the workspace check on purpose: the operator typed the path, and the
+    // guard exists to stop a *model* choosing one. Existence and "is a file" are still checked, so a
+    // typo says so here instead of turning into an AppleScript error three layers down.
+    for path in file.iter().filter(|path| !path.trim().is_empty()) {
+        let messenger = send::Messenger::from_config(&config);
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => {
+                let outcome = messenger.send_file(&guid, path, &handle, 120.0);
+                println!(
+                    "{} {path}",
+                    if outcome.ok {
+                        format!("attached via {}", outcome.detail)
+                    } else {
+                        code = 1;
+                        format!("failed to attach: {}", outcome.detail)
+                    }
+                );
+            }
+            Ok(_) => {
+                code = 1;
+                println!("{path} is not a file, skipping");
+            }
+            Err(exc) => {
+                code = 1;
+                println!("{path}: {exc}");
+            }
+        }
+    }
+    Ok(code)
 }
 
 fn cmd_react(
