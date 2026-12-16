@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use imessage_bridge::agent::Harness;
 use imessage_bridge::config::Config;
+use imessage_bridge::exec::Cancel;
 use imessage_bridge::exec::Exec;
 use imessage_bridge::send::Outcome;
 use imessage_bridge::state::State;
@@ -254,6 +255,9 @@ pub struct FakeHarness {
     /// the turn needs the turn to last longer than the instant a canned reply takes to hand back —
     /// otherwise it is a race dressed up as an assertion.
     pub delay_ms: Arc<Mutex<u64>>,
+    /// …but only for this many of the turn calls. Turns run in parallel now, so a test that wants
+    /// one thread slow and another quick needs the delay to apply to the first call only.
+    pub slow_turns: Arc<Mutex<usize>>,
 
     /// The deadline each call was handed, in seconds. `0` is the promise that a turn may run as long
     /// as it likes, so a test can assert on it instead of trusting the config.
@@ -276,6 +280,11 @@ impl FakeHarness {
     /// Make every turn call take at least `ms`, so a ticker or a timeout has something to run in.
     pub fn set_delay(&self, ms: u64) {
         *self.delay_ms.lock().unwrap() = ms;
+    }
+
+    /// Apply the delay to the first `count` turn calls only, leaving later calls quick.
+    pub fn slow_first_turns(&self, count: usize) {
+        *self.slow_turns.lock().unwrap() = count;
     }
 
     pub fn failing(code: i32, stderr: &str) -> FakeHarness {
@@ -363,7 +372,19 @@ impl Harness for FakeHarness {
         &self,
         argv: &[String],
         timeout: f64,
+        cwd: Option<&str>,
+    ) -> Result<Exec, imessage_bridge::Error> {
+        // A plain call has nothing to stop it with. The cancellable path is the real one, so that
+        // is where the behaviour lives and this is the shorthand.
+        self.run_cancellable(argv, timeout, cwd, &Cancel::new())
+    }
+
+    fn run_cancellable(
+        &self,
+        argv: &[String],
+        timeout: f64,
         _cwd: Option<&str>,
+        cancel: &Cancel,
     ) -> Result<Exec, imessage_bridge::Error> {
         self.timeouts.lock().unwrap().push(timeout);
         let picker = argv.iter().any(|a| a == "--no-session");
@@ -381,10 +402,28 @@ impl Harness for FakeHarness {
         {
             panic!("boom: the harness double was told to fail this turn");
         }
-        if !picker {
-            let delay = *self.delay_ms.lock().unwrap();
-            if delay > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(delay));
+        // `slow_turns == 0` means every turn call is slow (what the ticker and cancel tests want);
+        // a count delays just the first that many, so one thread can be grinding while another is
+        // answered quickly.
+        let cap = *self.slow_turns.lock().unwrap();
+        let this_one_is_slow = cap == 0 || turn_number <= cap;
+        let delay = *self.delay_ms.lock().unwrap();
+        if !picker && this_one_is_slow && delay > 0 {
+            // The delay is interruptible, because the thing under test is what happens when a turn
+            // is called off partway through it. Returning early on cancel without this would let
+            // every stop-by-text test pass against a double that never stopped.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(delay);
+            while std::time::Instant::now() < deadline {
+                if cancel.cancelled() {
+                    return Ok(Exec {
+                        stdout: String::new(),
+                        stderr: "stopped on request".to_string(),
+                        code: 143,
+                        timed_out: false,
+                        cancelled: true,
+                    });
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         let stdout = if picker {
@@ -397,7 +436,40 @@ impl Harness for FakeHarness {
             stderr: self.stderr.lock().unwrap().clone(),
             code: *self.code.lock().unwrap(),
             timed_out: *self.timed_out.lock().unwrap(),
+            cancelled: false,
         })
+    }
+}
+
+/// A harness that really forks, for the one test that has to prove a real child process is killed.
+///
+/// It goes through `exec::run_unguarded_cancellable`, which is the deliberate way to lift the test
+/// guard: `Harness::run` would refuse under the guard and the test would pass against a child that
+/// was never started. Nothing else should use this.
+#[derive(Clone, Default)]
+pub struct RealHarness {
+    pub last_argv: Arc<Mutex<Vec<String>>>,
+}
+
+impl Harness for RealHarness {
+    fn run(
+        &self,
+        argv: &[String],
+        timeout: f64,
+        cwd: Option<&str>,
+    ) -> Result<Exec, imessage_bridge::Error> {
+        self.run_cancellable(argv, timeout, cwd, &imessage_bridge::exec::Cancel::new())
+    }
+
+    fn run_cancellable(
+        &self,
+        argv: &[String],
+        timeout: f64,
+        cwd: Option<&str>,
+        cancel: &imessage_bridge::exec::Cancel,
+    ) -> Result<Exec, imessage_bridge::Error> {
+        *self.last_argv.lock().unwrap() = argv.to_vec();
+        imessage_bridge::exec::run_unguarded_cancellable(argv, timeout, cwd, cancel)
     }
 }
 
@@ -889,6 +961,7 @@ impl Runner for Scripted {
             stderr: self.stderr.lock().unwrap().clone(),
             code: *self.code.lock().unwrap(),
             timed_out: false,
+            cancelled: false,
         })
     }
 }

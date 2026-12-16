@@ -321,3 +321,65 @@ fn a_turn_may_run_without_any_deadline() {
         "{error}"
     );
 }
+
+// -- long-running tasks ---------------------------------------------------
+
+#[test]
+fn a_task_reports_in_for_twelve_hours_by_default() {
+    let f = fixture(json!({}));
+    assert_eq!(f.config.task_update_minutes, 120.0, "every two hours");
+    assert_eq!(
+        f.config.task_max_updates, 6,
+        "…six times, which is twelve hours"
+    );
+    assert_eq!(
+        f.config.task_concurrency, 2,
+        "a build does not hold up the operator"
+    );
+    assert_eq!(f.config.stop_words[0], "stop");
+    assert!(f.config.stopped_text.contains("Stopped"));
+}
+
+#[test]
+fn progress_updates_can_be_widened_or_stopped() {
+    let f = fixture(json!({"task": {"update_minutes": 30, "max_updates": 24}}));
+    assert_eq!(f.config.task_update_minutes, 30.0);
+    assert_eq!(f.config.task_max_updates, 24, "12 hours at half-hourly");
+    let off = fixture(json!({"task": {"update_minutes": 0}}));
+    assert_eq!(off.config.task_update_minutes, 0.0);
+}
+
+#[test]
+fn an_update_interval_under_five_minutes_is_refused() {
+    // Progress bubbles are not a progress bar. Five minutes is already faster than anybody reads.
+    let dir = support::TempDir::new("fast-updates");
+    let path = dir.join("config.json");
+    let mut payload = support::payload(&dir, "/tmp/chat.db");
+    support::merge(&mut payload, json!({"task": {"update_minutes": 2}}));
+    std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+    let error = Config::load(Some(&path.to_string_lossy())).expect_err("refused");
+    assert!(error.to_string().contains("update_minutes"), "{error}");
+}
+
+#[test]
+fn the_stop_phrase_list_can_be_the_operators_own() {
+    let f = fixture(json!({"task": {"stop_words": ["halt"], "stopped_text": "Stopped."}}));
+    assert_eq!(f.config.stop_words, vec!["halt".to_string()]);
+    assert_eq!(f.config.stopped_text, "Stopped.");
+    // An explicit empty list is "no stop words", not "the defaults I forgot to type".
+    let none = fixture(json!({"task": {"stop_words": []}}));
+    assert!(none.config.stop_words.is_empty(), "stop-by-text disabled");
+}
+
+#[test]
+fn concurrency_is_between_one_and_four() {
+    for (configured, expected) in [
+        (json!(0), 1usize),
+        (json!(1), 1),
+        (json!(3), 3),
+        (json!(99), 4),
+    ] {
+        let f = fixture(json!({"task": {"concurrency": configured}}));
+        assert_eq!(f.config.task_concurrency, expected, "{configured}");
+    }
+}

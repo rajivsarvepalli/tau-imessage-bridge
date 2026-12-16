@@ -142,3 +142,85 @@ fn a_negative_timeout_is_the_same_promise_as_zero() {
     assert_eq!(result.code, 0);
     assert!(!result.timed_out);
 }
+
+#[test]
+fn a_running_child_can_be_stopped_from_another_thread() {
+    // The shape of "text me to call it off": one thread waits on the child, another flips the flag.
+    let cancel = exec::Cancel::new();
+    let flag = cancel.clone();
+    let waiter = std::thread::spawn(move || {
+        exec::run_unguarded_cancellable(
+            &["/bin/sleep".to_string(), "30".to_string()],
+            300.0,
+            None,
+            &flag,
+        )
+    });
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    cancel.cancel();
+    let started = imessage_bridge::paths::now();
+    let result = waiter
+        .join()
+        .expect("the waiter")
+        .expect("a stop is a result, not an error");
+    let elapsed = imessage_bridge::paths::now() - started;
+    assert!(result.cancelled, "the run should report being stopped");
+    assert!(!result.timed_out, "nothing timed out: {:?}", result);
+    assert!(!result.ok(), "a stopped run is not a success");
+    assert!(
+        elapsed < 3.0,
+        "the child was still running {elapsed:.1}s after the stop: {:?}",
+        result.stderr
+    );
+}
+
+#[test]
+fn stopping_a_child_takes_everything_it_started() {
+    // The child is its own process group, so the kill reaches its children too. A stopped harness
+    // that leaves the build it started running is a leak the operator cannot see.
+    let dir = support::TempDir::new("cancel-group");
+    let marker = dir.join("grandchild-still-alive");
+    let script = dir.join("tree.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n( sleep 8; touch {:?} ) &\nsleep 30\n",
+            marker.to_string_lossy()
+        ),
+    )
+    .expect("write the script");
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make it runnable");
+
+    let cancel = exec::Cancel::new();
+    let flag = cancel.clone();
+    let path = script.to_string_lossy().to_string();
+    let waiter = std::thread::spawn(move || {
+        exec::run_unguarded_cancellable(&["/bin/sh".to_string(), path], 300.0, None, &flag)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    cancel.cancel();
+    let result = waiter
+        .join()
+        .expect("the waiter")
+        .expect("a stop is a result");
+    assert!(result.cancelled, "{result:?}");
+    // Long enough for the grandchild to have written its marker had it survived.
+    std::thread::sleep(std::time::Duration::from_millis(9_000));
+    assert!(
+        !marker.exists(),
+        "the grandchild outlived the group kill: {:?}",
+        marker
+    );
+}
+
+#[test]
+fn an_uncancellable_run_still_reports_its_exit_code() {
+    // `run` did not change shape when cancellation was added; assert that on the real thing.
+    let cancel = exec::Cancel::new();
+    let result =
+        exec::run_unguarded_cancellable(&["/usr/bin/true".to_string()], 10.0, None, &cancel)
+            .expect("true runs");
+    assert!(result.ok(), "{result:?}");
+    assert!(!result.cancelled);
+}

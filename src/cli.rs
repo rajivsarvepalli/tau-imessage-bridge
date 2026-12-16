@@ -460,6 +460,7 @@ fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
         "pending_retries": state.pending_retries(),
         "threads": state.data.threads,
         "replies_last_hour": replies_last_hour,
+        "running": state.data.running,
     });
     if as_json {
         println!(
@@ -550,6 +551,41 @@ fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
         }
     }
     println!("paused:       {}", if paused { "yes" } else { "no" });
+    // Turns run beside the loop, so "is it working or is it stuck" is a question the daemon can now
+    // answer from another process. Each row says how far in it is and how to call it off.
+    let running: Vec<&Value> = state
+        .data
+        .running
+        .as_ref()
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().collect())
+        .unwrap_or_default();
+    if running.is_empty() {
+        println!("turns:        none running");
+    } else {
+        println!("turns:        {} running", running.len());
+        for row in &running {
+            let minutes = row["minutes_in"].as_f64().unwrap_or(0.0);
+            let updates = row["updates_sent"].as_i64().unwrap_or(0);
+            println!(
+                "                {:<16} {:.0}m in, {} progress update(s) — text {} in that thread to stop it",
+                clip(
+                    row["contact"]
+                        .as_str()
+                        .unwrap_or_else(|| row["chat"].as_str().unwrap_or("?")),
+                    16
+                ),
+                minutes,
+                updates,
+                config
+                    .stop_words
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "stop".to_string())
+                    .to_uppercase(),
+            );
+        }
+    }
     println!("watermark:    {}", state.global_watermark());
     println!(
         "stats:        {}",

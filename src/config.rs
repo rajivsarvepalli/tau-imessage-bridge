@@ -13,6 +13,18 @@ use crate::error::{Error, Result};
 use crate::paths;
 
 pub const TIERS: [&str; 3] = ["operator", "trusted", "limited"];
+
+/// What calls a running task off, matched against the whole message. Deliberately blunt: "stop" is
+/// unambiguous in a thread where the bridge just said it was working on something, and anything more
+/// subtle ("actually never mind about that report") is a conversation, not a kill signal.
+pub const DEFAULT_STOP_WORDS: [&str; 6] = [
+    "stop",
+    "cancel",
+    "stop that",
+    "stop it",
+    "kill it",
+    "cancel that",
+];
 pub const ACK_METHODS: [&str; 4] = ["tapback", "text", "model", "none"];
 pub const START_MODES: [&str; 2] = ["new_only", "catch_up"];
 
@@ -275,6 +287,20 @@ pub struct Config {
     pub typing_indicator: bool,
     pub typing_interval: f64,
 
+    /// How many turns may run at once. 1 is the old serial loop: one long build holds everybody's
+    /// reply hostage until it finishes. 2 means the operator can ask something while a task grinds
+    /// and get an answer.
+    pub task_concurrency: usize,
+    /// Send "still working on it" this often, in minutes. 0 switches the updates off.
+    pub task_update_minutes: f64,
+    /// …and stop after this many, so a task that never comes back cannot text forever.
+    pub task_max_updates: usize,
+    /// What the operator texts to call a task off, whole message, tier=operator only.
+    pub stop_words: Vec<String>,
+    /// What goes back when a task is called off. Said out loud because silence after "stop" reads
+    /// as the bridge ignoring the instruction.
+    pub stopped_text: String,
+
     pub max_replies_per_hour: i64,
     pub min_seconds_between_turns: f64,
     pub takeover_pause_seconds: f64,
@@ -413,6 +439,7 @@ impl Config {
         let state_dir = expand(&logs.str_or("state_dir", &default_state_dir.to_string_lossy()));
 
         let agent = raw.obj("agent");
+        let task = raw.obj("task");
         let helpers = raw.obj("helpers");
         let root = paths::install_root();
         let rules_value = agent.str_or("rules_file", "rules/operator.example.md");
@@ -591,6 +618,27 @@ impl Config {
             typing_indicator: reply.bool_or("typing_indicator", false),
             typing_interval: reply.f64_or("typing_interval_seconds", 2.5),
 
+            task_concurrency: task.i64_or("concurrency", 2).clamp(1, 4) as usize,
+            task_update_minutes: task.f64_or("update_minutes", 120.0),
+            task_max_updates: task.i64_or("max_updates", 6).max(0) as usize,
+            stopped_text: task.str_or(
+                "stopped_text",
+                "Stopped. Nothing else is coming on that one.",
+            ),
+            // An absent key means the defaults; an explicit `[]` means the operator does not want a
+            // task to be callable-off by text. Reading those two as the same thing would ignore
+            // whichever one they meant.
+            stop_words: match task.get("stop_words").and_then(Value::as_array) {
+                Some(rows) => rows
+                    .iter()
+                    .filter_map(|row| row.as_str().map(str::to_string))
+                    .collect(),
+                None => DEFAULT_STOP_WORDS
+                    .iter()
+                    .map(|word| word.to_string())
+                    .collect(),
+            },
+
             max_replies_per_hour: limits.i64_or("max_replies_per_hour", 40),
             min_seconds_between_turns: limits.f64_or("min_seconds_between_turns", 3.0),
             takeover_pause_seconds: limits.f64_or("takeover_pause_minutes", 20.0) * 60.0,
@@ -674,6 +722,11 @@ impl Config {
         require(
             self.plan_max_chars >= 20,
             "ack.plan_max_chars must be at least 20 characters",
+        )?;
+        require(
+            self.task_update_minutes == 0.0 || self.task_update_minutes >= 5.0,
+            "task.update_minutes must be 0 (no updates) or at least 5 minutes; more often than \
+             that is not a progress update, it is spam",
         )?;
         require(
             self.typing_interval >= 0.5,

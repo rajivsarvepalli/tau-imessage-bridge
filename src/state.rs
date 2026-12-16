@@ -170,6 +170,10 @@ pub struct StateData {
     pub global_watermark: i64,
     pub db_access: Option<Value>,
     pub heartbeat: Option<Value>,
+    /// The turns running right now: who, how long, how many updates sent. Written every tick and
+    /// cleared when the last one comes back, so `bridge status` can tell "building" from "stuck"
+    /// from another process.
+    pub running: Option<Value>,
     pub last_probe: Option<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,

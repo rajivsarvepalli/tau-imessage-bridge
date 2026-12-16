@@ -101,9 +101,23 @@ impl Harness {
 
     /// One poll, honouring the batch window, exactly as the daemon polls.
     fn poll(&mut self) -> usize {
-        self.bridge
+        let mut sent = self
+            .bridge
             .tick(&mut self.pending, false)
-            .expect("the fake db is readable")
+            .expect("the fake db is readable");
+        // A turn runs beside the loop now, so "polled" and "answered" are two different moments.
+        // Keep polling until nothing is in flight, which is what the daemon's own sleep does.
+        for _ in 0..400 {
+            if !self.bridge.has_turns_running() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            sent += self
+                .bridge
+                .tick(&mut self.pending, false)
+                .expect("the fake db is readable");
+        }
+        sent
     }
 
     /// One poll that also closes the batch, which is what `bridge once` does.
@@ -121,6 +135,11 @@ impl Harness {
             options.unix_time = imessage_bridge::paths::now();
         }
         self.fake.message(chat, handle, text, options)
+    }
+
+    /// A text from the operator's own thread, which is the only one allowed to call a task off.
+    fn operator_inbound(&mut self, text: &str) -> i64 {
+        self.inbound_as(OPERATOR_CHAT, OPERATOR, text, MessageOptions::default())
     }
 
     fn outbound(&mut self, text: &str) -> i64 {
@@ -577,7 +596,8 @@ fn no_agent_still_acknowledges() {
     let mut h = Harness::new(json!({}));
     h.no_agent();
     h.inbound("lmao look at this");
-    assert_eq!(h.poll(), 1);
+    // Nothing was asked, so nothing was completed. The acknowledgement is the whole turn.
+    assert_eq!(h.poll(), 0);
     assert!(h.agent.picker_calls().is_empty());
     assert!(h.prompts().is_empty(), "the harness was never asked");
     assert_eq!(h.reacted()[0].1, "laugh");
@@ -1454,8 +1474,13 @@ fn a_turn_that_panics_does_not_kill_the_loop() {
     let mut h = Harness::new(json!({}));
     h.agent.panic_on_turn(1);
     h.inbound("hello?");
-    assert_eq!(h.poll(), 0, "the turn failed");
+    assert_eq!(h.poll(), 1, "the turn failed, and was dealt with");
     assert!(h.kinds().contains(&"turn_failed".to_string()));
+    assert!(
+        h.sent().iter().all(|(_, text)| text != "On it."),
+        "a panicked turn must not send an answer it never produced: {:?}",
+        h.sent()
+    );
     h.inbound("hello again");
     assert_eq!(h.poll(), 1, "and the loop is still alive");
     assert_eq!(
@@ -1653,4 +1678,437 @@ fn a_short_answer_is_not_flagged() {
     h.inbound("hi");
     h.poll_now();
     assert!(!h.kinds().contains(&"verbose_reply".to_string()));
+}
+
+// -- long-running tasks ---------------------------------------------------
+
+/// Poll until nothing is in flight (or the loop has spun long enough), returning what was answered.
+fn run_until_idle(h: &mut Harness) -> usize {
+    let mut done = 0;
+    for _ in 0..600 {
+        done += h.bridge.tick(&mut h.pending, false).expect("poll");
+        if !h.bridge.has_turns_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    done
+}
+
+#[test]
+fn a_long_turn_does_not_stop_anybody_else_being_answered() {
+    // The old loop was serial, so a two-hour build meant nobody else got a tapback, a plan, or a
+    // reply for two hours. A turn runs beside the loop now; the loop keeps reading, acknowledging
+    // and answering while it grinds.
+    let mut h = Harness::new(json!({}));
+    h.agent.set_delay(2_500);
+    h.agent.slow_first_turns(1);
+    h.inbound("this will take a while");
+    h.bridge
+        .tick(&mut h.pending, false)
+        .expect("the first poll starts the turn");
+    assert!(h.bridge.has_turns_running(), "the turn is running");
+
+    h.operator_inbound("quick one: what is 12 times 7");
+    for _ in 0..200 {
+        h.bridge.tick(&mut h.pending, false).expect("poll");
+        if h.sent().iter().any(|(chat, _)| chat == OPERATOR_CHAT) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let midflight = h.sent();
+    assert!(
+        midflight.iter().any(|(chat, _)| chat == OPERATOR_CHAT),
+        "the operator was made to wait for somebody else's build: {midflight:?}"
+    );
+    assert!(
+        !midflight.iter().any(|(chat, _)| chat == FRIEND_CHAT),
+        "the long turn finished early: {midflight:?}"
+    );
+    assert!(
+        h.reacted()
+            .iter()
+            .any(|(chat, _, _, _)| chat == OPERATOR_CHAT),
+        "the operator was not even acknowledged"
+    );
+    assert!(
+        h.bridge.has_turns_running(),
+        "the long turn was somehow finished while the short one was answered"
+    );
+
+    run_until_idle(&mut h);
+    assert!(
+        h.sent()
+            .iter()
+            .any(|(chat, text)| chat == FRIEND_CHAT && text == "On it."),
+        "the long turn never landed: {:?}",
+        h.sent()
+    );
+}
+
+#[test]
+fn one_thread_is_never_answered_twice_at_once() {
+    // Two turns in one thread would be two harness calls continuing the same session, both writing
+    // the same files. Parallelism is across threads, never within one.
+    let mut h = Harness::new(json!({}));
+    h.agent.set_delay(400);
+    h.inbound("first");
+    h.bridge.tick(&mut h.pending, false).expect("start");
+    assert!(h.bridge.has_turns_running());
+    h.inbound("second");
+    for _ in 0..20 {
+        h.bridge.tick(&mut h.pending, false).expect("poll");
+    }
+    assert_eq!(
+        h.agent.turn_calls().len(),
+        1,
+        "a second turn started while the first was still running"
+    );
+    run_until_idle(&mut h);
+    assert!(
+        h.agent.turn_calls().len() >= 2,
+        "and then the second one ran"
+    );
+}
+
+#[test]
+fn a_long_turn_says_it_is_still_working() {
+    let mut h = Harness::new(json!({}));
+    // 0.01 minutes is 600ms, which is a progress interval you can watch in a test; the config
+    // floor is 5 minutes, which is one you would let an operator run.
+    h.bridge.config.task_update_minutes = 0.01;
+    h.bridge.config.task_max_updates = 2;
+    h.agent.set_delay(2_000);
+    h.inbound("rebuild the whole thing");
+    run_until_idle(&mut h);
+    let sent = h.sent();
+    let progress: Vec<&String> = sent
+        .iter()
+        .filter(|(_, text)| text.contains("Still on it"))
+        .map(|(_, text)| text)
+        .collect();
+    assert!(!progress.is_empty(), "no progress bubble: {:?}", h.sent());
+    assert!(
+        progress[0].contains("in. Text STOP to call it off."),
+        "{progress:?}"
+    );
+    let event = h.last_event("progress_update");
+    assert_eq!(event["update"], json!(2), "the cap is 2: {event}");
+    assert!(event["chat"].as_str().unwrap().contains("15551234567"));
+    let events: Vec<Value> = h
+        .events()
+        .into_iter()
+        .filter(|event| event["event"] == json!("progress_update"))
+        .collect();
+    assert_eq!(events[0]["update"], json!(1), "{events:?}");
+}
+
+#[test]
+fn a_progress_update_names_the_plan_it_is_working_on() {
+    // The plan line already said what was happening; the update is the same task, later. Repeating
+    // it is what makes the bubble mean "that thing, still" instead of "something, somewhere".
+    let mut h = Harness::new(json!({"ack": {"method": "model", "plan": true}}));
+    h.agent.set_picker_reply("love\nRebuilding the site");
+    h.bridge.config.task_update_minutes = 0.01;
+    h.agent.set_delay(2_000);
+    h.inbound("the site is down, rebuild it");
+    run_until_idle(&mut h);
+    let sent = h.sent();
+    let plans: Vec<&String> = sent
+        .iter()
+        .filter(|(_, text)| text.contains("Rebuilding the site"))
+        .map(|(_, text)| text)
+        .collect();
+    assert!(
+        plans.iter().any(|text| text.contains("Still on it")),
+        "no update naming the plan: {:?}",
+        h.sent()
+    );
+}
+
+#[test]
+fn progress_updates_stop_at_the_cap() {
+    // A task that never comes back must not text forever. Six updates at the default interval is
+    // twelve hours of "still working on it", and then silence and a log line.
+    let mut h = Harness::new(json!({}));
+    h.bridge.config.task_update_minutes = 0.01;
+    h.bridge.config.task_max_updates = 2;
+    h.agent.set_delay(3_000);
+    h.inbound("boil the ocean");
+    run_until_idle(&mut h);
+    let progress = h
+        .sent()
+        .iter()
+        .filter(|(_, text)| text.contains("Still on it"))
+        .count();
+    assert_eq!(progress, 2, "capped at task_max_updates: {:?}", h.sent());
+}
+
+#[test]
+fn updates_are_off_when_the_interval_is_zero() {
+    let mut h = Harness::new(json!({}));
+    h.bridge.config.task_update_minutes = 0.0;
+    h.agent.set_delay(300);
+    h.inbound("quiet please");
+    run_until_idle(&mut h);
+    assert!(
+        h.sent()
+            .iter()
+            .all(|(_, text)| !text.contains("Still on it")),
+        "{:?}",
+        h.sent()
+    );
+    assert!(!h.kinds().contains(&"progress_update".to_string()));
+}
+
+#[test]
+fn the_operator_can_call_a_task_off_by_text() {
+    let mut h = Harness::new(json!({}));
+    h.agent.set_delay(4_000);
+    h.operator_inbound("reindex everything");
+    h.bridge.tick(&mut h.pending, false).expect("start");
+    assert!(h.bridge.has_turns_running());
+
+    h.operator_inbound("stop");
+    let at = imessage_bridge::paths::now();
+    for _ in 0..200 {
+        h.bridge.tick(&mut h.pending, false).expect("poll");
+        if !h.bridge.has_turns_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let waited = imessage_bridge::paths::now() - at;
+    assert!(
+        !h.bridge.has_turns_running(),
+        "the turn outlived the stop: still running after {waited:.1}s"
+    );
+    assert!(
+        waited < 2.0,
+        "it should have died within a second of the stop, took {waited:.1}s"
+    );
+    assert!(h.kinds().contains(&"turn_stop_requested".to_string()));
+    let agent_event = h.last_event("agent");
+    assert_eq!(agent_event["cancelled"], json!(true), "{agent_event}");
+    assert_eq!(
+        h.sent().last().map(|(_, text)| text.as_str()),
+        Some("Stopped. Nothing else is coming on that one."),
+        "the operator should be told it stopped: {:?}",
+        h.sent()
+    );
+    assert!(
+        h.sent().iter().all(|(_, text)| text != "On it."),
+        "a stopped turn must not also send its canned answer: {:?}",
+        h.sent()
+    );
+}
+
+#[test]
+fn a_stop_from_somebody_else_is_just_a_text() {
+    // Only the operator runs this machine. A trusted contact saying "stop" is a message about
+    // something, and the answer to it comes from the harness rather than from a kill signal.
+    let mut h = Harness::new(json!({}));
+    h.agent.set_delay(600);
+    h.inbound("start the long job");
+    h.bridge.tick(&mut h.pending, false).expect("start");
+    h.inbound("stop");
+    h.bridge.tick(&mut h.pending, false).expect("poll");
+    assert!(
+        h.bridge.has_turns_running(),
+        "a trusted contact cancelled the operator's task"
+    );
+    assert!(!h.kinds().contains(&"turn_stop_requested".to_string()));
+    run_until_idle(&mut h);
+}
+
+#[test]
+fn the_stop_word_has_to_be_the_whole_message() {
+    let mut h = Harness::new(json!({}));
+    h.agent.set_delay(600);
+    h.operator_inbound("start the long job");
+    h.bridge.tick(&mut h.pending, false).expect("start");
+    for text in ["stop by 5", "can we stop at the shop", "STOP THAT tomorrow"] {
+        h.inbound_as(OPERATOR_CHAT, OPERATOR, text, MessageOptions::default());
+        h.bridge.tick(&mut h.pending, false).expect("poll");
+    }
+    assert!(
+        h.bridge.has_turns_running(),
+        "a sentence containing 'stop' cancelled the task"
+    );
+    run_until_idle(&mut h);
+}
+
+#[test]
+fn what_is_running_shows_up_in_state() {
+    // `bridge status` runs in a different process. Without this it cannot tell "building" from
+    // "stuck", which is the whole reason for the log's turn_running heartbeat.
+    let mut h = Harness::new(json!({}));
+    h.agent.set_delay(500);
+    h.inbound("compile the internet");
+    h.bridge.tick(&mut h.pending, false).expect("start");
+    h.bridge
+        .tick(&mut h.pending, false)
+        .expect("publish the running turns");
+    let state = std::fs::read_to_string(Path::new(&support::state_path(&h.f))).expect("state");
+    let state: Value = serde_json::from_str(&state).expect("state is JSON");
+    let running = state["running"].as_array().cloned().unwrap_or_default();
+    assert_eq!(running.len(), 1, "{state}");
+    assert_eq!(running[0]["contact"], json!("Friend"), "{running:?}");
+    assert_eq!(running[0]["cancellable"], json!(true));
+
+    run_until_idle(&mut h);
+    let state = std::fs::read_to_string(Path::new(&support::state_path(&h.f))).expect("state");
+    let state: Value = serde_json::from_str(&state).expect("state is JSON");
+    assert!(
+        state.get("running").map(|v| v.is_null()).unwrap_or(true),
+        "the row outlived the turn: {state}"
+    );
+}
+
+// -- the pieces of a progress line ----------------------------------------
+
+#[test]
+fn elapsed_is_said_the_way_a_person_says_it() {
+    assert_eq!(imessage_bridge::daemon::elapsed(45.0), "0m");
+    assert_eq!(imessage_bridge::daemon::elapsed(45.0 * 60.0), "45m");
+    assert_eq!(imessage_bridge::daemon::elapsed(2.0 * 3600.0), "2h");
+    assert_eq!(
+        imessage_bridge::daemon::elapsed(2.0 * 3600.0 + 10.0 * 60.0),
+        "2h10m"
+    );
+    assert_eq!(imessage_bridge::daemon::elapsed(-3.0), "0m");
+}
+
+#[test]
+fn the_progress_line_says_what_how_long_and_how_to_stop() {
+    let line = imessage_bridge::daemon::progress_line("Rebuilding the site", 7_200.0, "stop");
+    assert_eq!(
+        line,
+        "Still on it: Rebuilding the site — 2h in. Text STOP to call it off."
+    );
+    // With no plan line there is still something honest to send.
+    assert_eq!(
+        imessage_bridge::daemon::progress_line("", 1_800.0, "cancel"),
+        "Still on it — 30m in. Text CANCEL to call it off."
+    );
+}
+
+#[test]
+fn a_progress_update_promises_nothing_it_will_not_honour() {
+    // `task.stop_words: []` switches stop-by-text off. The bubble must not then tell somebody to
+    // text a word the bridge will answer as a normal message.
+    let line = imessage_bridge::daemon::progress_line("Rebuilding the site", 7_200.0, "");
+    assert_eq!(line, "Still on it: Rebuilding the site — 2h in.");
+    assert!(!line.contains("Text"), "{line}");
+}
+
+#[test]
+fn only_a_message_that_is_entirely_a_stop_phrase_is_a_stop() {
+    let words = vec!["stop".to_string(), "cancel that".to_string()];
+    assert!(imessage_bridge::daemon::is_stop_phrase("stop", &words));
+    assert!(imessage_bridge::daemon::is_stop_phrase("  STOP! ", &words));
+    assert!(imessage_bridge::daemon::is_stop_phrase(
+        "cancel that",
+        &words
+    ));
+    assert!(!imessage_bridge::daemon::is_stop_phrase(
+        "stop by 5",
+        &words
+    ));
+    assert!(!imessage_bridge::daemon::is_stop_phrase(
+        "did it stop",
+        &words
+    ));
+    assert!(!imessage_bridge::daemon::is_stop_phrase("", &words));
+    assert!(!imessage_bridge::daemon::is_stop_phrase("stop", &[]));
+}
+
+#[test]
+fn a_real_child_is_killed_when_the_operator_calls_it_off() {
+    // The whole chain in one test, against a real process: the text, the flag, the kill of the
+    // child's process group, and the answer. Every other test here uses the double, which cannot
+    // prove that the harness that is actually running stops running.
+    let dir = support::TempDir::new("real-child");
+    let marker = dir.join("outlived-the-kill");
+    let script = dir.join("slow-harness.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep 3\ntouch {:?}\n",
+            marker.to_string_lossy().to_string()
+        ),
+    )
+    .expect("write the stub harness");
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make the stub harness runnable");
+
+    let mut fake = FakeDatabase::new();
+    fake.chat(OPERATOR, OPERATOR_CHAT, "", 1);
+    let f = fixture_with_db(
+        json!({
+            "agent": {"binary": script.to_string_lossy(), "timeout_seconds": 60},
+        }),
+        &fake.path,
+    );
+    let delivery = RecordingDelivery::new();
+    let state = State::open(&support::state_path(&f), false);
+    let mut bridge = Bridge::with_wiring(
+        f.config.clone(),
+        state,
+        Options::default(),
+        Arc::clone(&delivery) as Arc<dyn Delivery + Send + Sync>,
+        Arc::new(support::RealHarness::default()) as Arc<dyn HarnessTrait + Send + Sync>,
+    );
+    bridge.open().expect("the fake chat.db opens");
+
+    fake.message(
+        OPERATOR_CHAT,
+        OPERATOR,
+        "reindex everything",
+        MessageOptions::default(),
+    );
+    let mut pending = HashMap::new();
+    bridge.tick(&mut pending, false).expect("poll");
+    assert!(
+        bridge.has_turns_running(),
+        "the real harness child should be running"
+    );
+
+    fake.message(
+        OPERATOR_CHAT,
+        OPERATOR,
+        "stop",
+        MessageOptions {
+            unix_time: imessage_bridge::paths::now(),
+            ..Default::default()
+        },
+    );
+    let began = imessage_bridge::paths::now();
+    for _ in 0..200 {
+        bridge.tick(&mut pending, false).expect("poll");
+        if !bridge.has_turns_running() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let stopped_after = imessage_bridge::paths::now() - began;
+    assert!(!bridge.has_turns_running(), "the child outlived the stop");
+    assert!(
+        stopped_after < 2.0,
+        "the stop took {stopped_after:.1}s; it should land within a poll or two"
+    );
+    let sent = delivery.sent();
+    assert!(
+        sent.iter().any(|(_, text)| text.starts_with("Stopped.")),
+        "the operator was not told it stopped: {sent:?}"
+    );
+
+    // Long enough for the child to have written its marker had the kill missed it.
+    std::thread::sleep(std::time::Duration::from_millis(4_500));
+    assert!(
+        !marker.exists(),
+        "the harness child survived the stop and finished its work: {:?}",
+        marker
+    );
 }

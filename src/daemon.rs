@@ -1,7 +1,10 @@
 //! The loop: watch for incoming texts, acknowledge, ask the harness, answer.
 //!
-//! One thread at a time, oldest thread first. Serial on purpose: two runs editing the same
-//! checkout because two texts landed a second apart is worse than a two second wait.
+//! Reading, acknowledging and delivering happen on this thread; the harness call happens on one of
+//! its own. A turn that takes two hours used to hold the whole bridge for two hours — no polling,
+//! no tapback on anything anybody else sent, no way to be told to stop. Now the loop keeps turning
+//! beside it: up to `task.concurrency` turns at a time, one per thread, oldest thread first, and
+//! every finished answer delivered here in arrival order.
 //!
 //! Two things are injected rather than called directly — [`crate::send::Delivery`] for anything
 //! that leaves the Mac, [`crate::agent::Harness`] for the model call — so the whole loop can be
@@ -17,6 +20,7 @@ use serde_json::{Value, json};
 use crate::agent::{self, AgentResult, Harness, Turn};
 use crate::config::{Config, Contact};
 use crate::db::{self, ChatStore, Msg};
+use crate::exec::Cancel;
 use crate::logging::{clip, log};
 use crate::media;
 use crate::paths::now;
@@ -133,6 +137,66 @@ impl Ticker {
     }
 }
 
+/// The turn's own thread: ask the harness, and only the harness.
+///
+/// Nothing in here touches state, chat.db, or the send queue — the loop does all of that when this
+/// comes back, so there is one writer to `state.json` and one order to the retry queue whatever the
+/// turns finish in. A panic in the harness call is caught and reported as a failed turn rather than
+/// taking the thread (and the reply with it) down.
+fn run_turn(
+    config: Config,
+    harness: Arc<dyn Harness + Send + Sync>,
+    delivery: Arc<dyn Delivery + Send + Sync>,
+    typing_claim: Arc<AtomicBool>,
+    cancel: Cancel,
+    prepared: PreparedTurn,
+) -> WorkerOutcome {
+    let began = now();
+    // The three-dot bubble is one composer, so only the turn that claimed it may pulse it. A second
+    // turn running alongside simply goes without the indicator rather than fighting for the keyboard.
+    let claimed = prepared.typing_indicator
+        && typing_claim
+            .compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+    let ticker = claimed.then(|| Ticker::start(delivery, prepared.typing_interval, 2));
+    let attempt = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if !prepared.fake_reply.is_empty() {
+            AgentResult::new(prepared.fake_reply.clone(), 0)
+        } else {
+            agent::run_agent_cancelled(
+                &config,
+                &prepared.contact,
+                &prepared.prompt,
+                prepared.continue_session,
+                None,
+                &cancel,
+                &*harness,
+            )
+        }
+    }));
+    let panicked = attempt.is_err();
+    let result = attempt.unwrap_or_else(|_| AgentResult {
+        text: String::new(),
+        returncode: 125,
+        stderr: "the turn panicked while asking the harness".to_string(),
+        timed_out: false,
+        cancelled: false,
+        session_dir: String::new(),
+    });
+    let report = ticker.map(|ticker| ticker.stop());
+    if claimed {
+        typing_claim.store(false, Ordering::Relaxed);
+    }
+    WorkerOutcome {
+        result,
+        seconds: now() - began,
+        pulses: report.as_ref().map(|r| r.pulses).unwrap_or(0),
+        typing_reason: report.map(|r| r.reason).unwrap_or_default(),
+        claimed,
+        panicked,
+    }
+}
+
 fn sleep_until(flag: &AtomicBool, seconds: f64) -> bool {
     let deadline = now() + seconds;
     while now() < deadline {
@@ -195,6 +259,113 @@ impl Pending {
     }
 }
 
+/// What the loop reads out of chat.db before it asks anything: history, attachments, the
+/// acknowledgement, the prompt. Built on the loop's own thread, then moved to the worker with the
+/// turn, because chat.db is not something two threads should be holding.
+#[derive(Debug, Clone)]
+pub struct PreparedTurn {
+    pub chat_guid: String,
+    pub contact: Contact,
+    pub prompt: String,
+    pub turn_number: i64,
+    /// The second and later turns of a thread continue its session; the first one starts it.
+    pub continue_session: bool,
+    /// The "doing this now" line already sent, if any. It is what the progress update refers to.
+    pub plan: String,
+    /// `--reply`: answer with this instead of asking the harness.
+    pub fake_reply: String,
+    /// Pulse the composer for the length of this turn. Decided on the loop's thread, because it
+    /// depends on whether this is a rehearsal.
+    pub typing_indicator: bool,
+    pub typing_interval: f64,
+}
+
+/// What a worker came back with.
+#[derive(Debug, Clone)]
+pub struct WorkerOutcome {
+    pub result: AgentResult,
+    pub seconds: f64,
+    /// What the typing ticker managed to do, for the log line. `claimed` says this turn owned the
+    /// composer, which is what makes "no pulses" a warning rather than nothing to report.
+    pub pulses: usize,
+    pub typing_reason: String,
+    pub claimed: bool,
+    /// The harness call panicked. Caught on the worker so the loop survives, but the thread that
+    /// was supposed to answer has an answer of "that turned over", not a text.
+    pub panicked: bool,
+}
+
+/// A turn that is running beside the loop rather than inside it.
+pub struct InFlight {
+    /// Kept because delivering the answer needs the thread, the handle and the contact's tier.
+    pub entry: Pending,
+    pub began: f64,
+    pub turn_number: i64,
+    /// Handed to the worker; flipped by the loop when the operator texts to stop.
+    pub cancel: Cancel,
+    pub joiner: Option<std::thread::JoinHandle<WorkerOutcome>>,
+    /// How many "still working" bubbles this turn has sent.
+    pub updates: usize,
+}
+
+impl InFlight {
+    pub fn seconds_in(&self, at: f64) -> f64 {
+        (at - self.began).max(0.0)
+    }
+}
+
+/// "45m", "2h", "2h10m" — however a person would say it in a text.
+pub fn elapsed(seconds: f64) -> String {
+    let minutes = (seconds / 60.0).floor().max(0.0) as i64;
+    let hours = minutes / 60;
+    let minutes = minutes % 60;
+    match (hours, minutes) {
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h{m}m"),
+    }
+}
+
+/// The "still working" bubble. It says what is running, how long it has been running, and how to
+/// stop it — in that order, because the third is the one they need if the first two are bad news.
+///
+/// With `stop_word` empty the last clause is dropped rather than left dangling: a bridge configured
+/// with `task.stop_words: []` must not offer an instruction it will ignore.
+pub fn progress_line(plan: &str, seconds: f64, stop_word: &str) -> String {
+    let what = if plan.trim().is_empty() {
+        "Still on it".to_string()
+    } else {
+        format!("Still on it: {}", clip(plan.trim(), 60))
+    };
+    let stop = stop_word.trim();
+    if stop.is_empty() {
+        return format!("{what} — {} in.", elapsed(seconds));
+    }
+    format!(
+        "{what} — {} in. Text {} to call it off.",
+        elapsed(seconds),
+        stop.to_uppercase()
+    )
+}
+
+/// Is this text a call to stop the running task?
+///
+/// The whole message has to be one of the phrases, matched case- and punctuation-insensitively. A
+/// narrow match is the point: "stop by 5" and "what time does the train stop" are questions, and a
+/// bridge that kills its own work on either has a worse bug than the one it is fixing.
+pub fn is_stop_phrase(text: &str, words: &[String]) -> bool {
+    let folded = text
+        .trim()
+        .to_lowercase()
+        .trim_end_matches(['.', '!', '?', ' '])
+        .trim()
+        .to_string();
+    !folded.is_empty()
+        && words
+            .iter()
+            .any(|word| word.trim().to_lowercase() == folded)
+}
+
 pub struct Bridge {
     pub config: Config,
     pub state: State,
@@ -209,6 +380,11 @@ pub struct Bridge {
     last_turn: HashMap<String, f64>,
     last_heartbeat: f64,
     last_db_error: f64,
+    /// Turns running on their own threads, keyed by chat. One per thread at a time.
+    in_flight: HashMap<String, InFlight>,
+    /// Only one turn may pulse the composer at a time: two tickers typing into the same window is a
+    /// flicker, and neither thread is the one Messages is showing.
+    typing_claim: Arc<AtomicBool>,
 }
 
 impl Bridge {
@@ -253,6 +429,8 @@ impl Bridge {
             last_turn: HashMap::new(),
             last_heartbeat: 0.0,
             last_db_error: 0.0,
+            in_flight: HashMap::new(),
+            typing_claim: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -565,6 +743,9 @@ impl Bridge {
             self.open()?;
         }
 
+        // Answers that came back while we were elsewhere are delivered before anything new is
+        // started, so the thread that has been waiting longest hears from us first.
+        let mut sent = self.reap_in_flight(at);
         self.collect(pending, at);
         if once {
             // A single poll has no "wait and see if more arrives"; answer what landed.
@@ -573,7 +754,14 @@ impl Bridge {
                 entry.last_seen = 0.0;
             }
         }
-        let sent = self.due_turns(pending, at);
+        // What `due_turns` started is not what this tick finished: a turn delivered on a later poll
+        // is counted there, so a caller summing ticks counts each answer once.
+        let _started = self.due_turns(pending, at);
+        if once {
+            // `bridge once` has nowhere to come back to, so it waits for the turns it started.
+            sent += self.drain_in_flight();
+        }
+        self.publish_running(at);
         let _ = self.state.save();
         self.heartbeat(at);
         Ok(sent)
@@ -655,6 +843,29 @@ impl Bridge {
                     ("attachments", json!(msg.attachments.len())),
                 ],
             );
+            // "stop" in a thread whose task is still running is an instruction to the bridge, not a
+            // question for the next turn. Only the operator can call a task off, and only with the
+            // whole message: "stop by 5" stays a question about a time.
+            if contact.tier == "operator"
+                && is_stop_phrase(&msg.text, &self.config.stop_words)
+                && self.in_flight.contains_key(&msg.chat_guid)
+            {
+                if let Some(flight) = self.in_flight.get_mut(&msg.chat_guid) {
+                    flight.cancel.cancel();
+                    log(
+                        &self.config.log_dir,
+                        "info",
+                        "turn_stop_requested",
+                        vec![
+                            ("chat", json!(msg.chat_guid)),
+                            ("turn", json!(flight.turn_number)),
+                            ("minutes_in", json!((flight.seconds_in(at) / 60.0).round())),
+                            ("text", json!(clip(&msg.text, 80))),
+                        ],
+                    );
+                }
+                continue;
+            }
             let fresh = !pending.contains_key(&msg.chat_guid);
             let chat_guid = msg.chat_guid.clone();
             let text = msg.text.clone();
@@ -698,17 +909,28 @@ impl Bridge {
     pub fn due_turns(&mut self, pending: &mut HashMap<String, Pending>, at: f64) -> usize {
         // A held thread's messages stay queued and are answered the moment the pause lifts, rather
         // than being skipped and lost — the hold tracks the live pause, not a deadline.
+        // A thread with a turn still running gets its new messages queued for the next turn. Two
+        // turns in one thread at once would be two model calls continuing the same session.
+        let running: Vec<String> = self.in_flight.keys().cloned().collect();
         let mut due: Vec<String> = pending
             .iter()
             .filter(|(guid, entry)| entry.ready(&self.config, at) && !self.paused(guid, at))
+            .filter(|(guid, _)| !running.contains(guid))
             .map(|(guid, _)| guid.clone())
             .collect();
         due.sort();
-        let mut handled = 0;
+        let mut started = 0;
         for guid in due {
+            // One turn per thread at a time, however many threads are being answered at once.
             let gap = at - self.last_turn.get(&guid).copied().unwrap_or(0.0);
             if gap < self.config.min_seconds_between_turns {
                 continue;
+            }
+            if self.in_flight.len() >= self.config.task_concurrency {
+                // Someone else's build is still running. Their reply is not more urgent than this
+                // one; whoever has waited longest goes first, and the rest are picked up on a tick
+                // after that, while the long turn keeps running.
+                break;
             }
             let Some(mut entry) = pending.remove(&guid) else {
                 continue;
@@ -717,10 +939,18 @@ impl Bridge {
             // A bug in one turn must not take the loop down: the next text would go unanswered,
             // silently, and the operator would only find out from the person who did not get a
             // reply. A panic is caught, logged, and counted.
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.handle(&mut entry)));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.prepare_turn(&mut entry)
+                    .map(|prepared| (entry, prepared))
+            }));
             match outcome {
-                Ok(Ok(())) => handled += 1,
+                Ok(Ok((entry, Some(prepared)))) => {
+                    self.spawn(entry, prepared);
+                    started += 1;
+                }
+                // The turn was skipped without asking the harness (`--no-agent`), so there is
+                // nothing to deliver and nothing running.
+                Ok(Ok((_, None))) => {}
                 Ok(Err(exc)) => {
                     self.state.stat("errors", 1);
                     log(
@@ -747,11 +977,14 @@ impl Bridge {
                 }
             }
         }
-        handled
+        started
     }
 
-    /// One turn for one thread: build the prompt, ask, clean, deliver.
-    pub fn handle(&mut self, entry: &mut Pending) -> crate::error::Result<()> {
+    /// Everything a turn needs that must happen on the loop's own thread: read the history and the
+    /// attachments out of chat.db, acknowledge, work out the prompt.
+    ///
+    /// `None` means there is nothing to ask — `--no-agent`, or a turn the options say to skip.
+    fn prepare_turn(&mut self, entry: &mut Pending) -> crate::error::Result<Option<PreparedTurn>> {
         let config = self.config.clone();
         let cap = config.max_messages_per_turn as usize;
         let dropped = entry.messages.len().saturating_sub(cap);
@@ -801,36 +1034,282 @@ impl Bridge {
                     ("text", json!(clip(&turn.body(), 120))),
                 ],
             );
-            return Ok(());
+            return Ok(None);
         }
         let prompt = agent::build_prompt(&config, &turn);
-        let began = now();
-        let ticker = self.start_typing(entry);
-        let result = if !self.options.fake_reply.is_empty() {
-            AgentResult::new(self.options.fake_reply.clone(), 0)
-        } else {
-            agent::run_agent(
-                &config,
-                &entry.contact,
-                &prompt,
-                turn_number > 1,
-                None,
-                &*self.harness,
-            )
+        Ok(Some(PreparedTurn {
+            chat_guid: entry.chat_guid.clone(),
+            contact: entry.contact.clone(),
+            prompt,
+            turn_number,
+            continue_session: turn_number > 1,
+            plan: entry.plan.clone(),
+            fake_reply: self.options.fake_reply.clone(),
+            typing_indicator: !self.options.dry_run && config.typing_indicator,
+            typing_interval: config.typing_interval,
+        }))
+    }
+
+    /// Hand a prepared turn to its own thread and carry on polling.
+    fn spawn(&mut self, entry: Pending, prepared: PreparedTurn) {
+        let config = self.config.clone();
+        // A placeholder is a real message, and it goes before the answer — which, with the turn
+        // running beside the loop now, means before the turn starts rather than after it.
+        if !self.options.dry_run
+            && !prepared.typing_indicator
+            && !config.typing_placeholder.is_empty()
+        {
+            log(
+                &config.log_dir,
+                "info",
+                "typing_placeholder",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("text", json!(config.typing_placeholder.clone())),
+                ],
+            );
+            let placeholder = config.typing_placeholder.clone();
+            self.send_entry(&entry, &placeholder);
+        }
+        let cancel = Cancel::new();
+        let harness = Arc::clone(&self.harness);
+        let delivery = Arc::clone(&self.delivery);
+        let typing_claim = Arc::clone(&self.typing_claim);
+        let flag = cancel.clone();
+        let chat_guid = entry.chat_guid.clone();
+        let turn_number = prepared.turn_number;
+        let worker_config = config.clone();
+        let joiner = std::thread::Builder::new()
+            .name(format!("turn:{}", clip(&chat_guid, 40)))
+            .spawn(move || {
+                run_turn(
+                    worker_config,
+                    harness,
+                    delivery,
+                    typing_claim,
+                    flag,
+                    prepared,
+                )
+            });
+        match joiner {
+            Ok(joiner) => {
+                self.in_flight.insert(
+                    chat_guid,
+                    InFlight {
+                        entry,
+                        began: now(),
+                        turn_number,
+                        cancel,
+                        joiner: Some(joiner),
+                        updates: 0,
+                    },
+                );
+            }
+            // No thread could be started — the process is out of them. Say so rather than let the
+            // messages vanish with the queue they were taken out of.
+            Err(exc) => {
+                self.state.stat("errors", 1);
+                log(
+                    &config.log_dir,
+                    "error",
+                    "turn_failed",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("detail", json!(format!("could not start the turn: {exc}"))),
+                    ],
+                );
+            }
+        }
+    }
+
+    /// Pick up the turns that have finished, and tell the waiting threads their task is alive.
+    ///
+    /// Delivery happens here, on the loop's thread, and nowhere else: one writer to `state.json`,
+    /// one order to the retry queue, and one place the rate limits are counted.
+    fn reap_in_flight(&mut self, at: f64) -> usize {
+        let mut delivered = 0;
+        let updates: Vec<String> = self
+            .in_flight
+            .iter()
+            .filter(|(_, flight)| self.update_due(flight, at))
+            .map(|(guid, _)| guid.clone())
+            .collect();
+        for guid in updates {
+            self.send_update(&guid, at);
+        }
+        let finished: Vec<String> = self
+            .in_flight
+            .iter()
+            .filter(|(_, flight)| {
+                flight
+                    .joiner
+                    .as_ref()
+                    .map(|joiner| joiner.is_finished())
+                    .unwrap_or(true)
+            })
+            .map(|(guid, _)| guid.clone())
+            .collect();
+        for guid in finished {
+            if let Some(flight) = self.in_flight.remove(&guid) {
+                self.finish_turn(flight, at);
+                delivered += 1;
+            }
+        }
+        delivered
+    }
+
+    /// Wait for every running turn and deliver it. This is what `bridge once` does: the command has
+    /// nowhere to come back to, so it stays for the answer however long the work takes.
+    fn drain_in_flight(&mut self) -> usize {
+        let mut delivered = 0;
+        while !self.in_flight.is_empty() {
+            let at = now();
+            let finished: Vec<String> = self
+                .in_flight
+                .iter()
+                .filter(|(_, flight)| {
+                    flight
+                        .joiner
+                        .as_ref()
+                        .map(|joiner| joiner.is_finished())
+                        .unwrap_or(true)
+                })
+                .map(|(guid, _)| guid.clone())
+                .collect();
+            for guid in finished {
+                if let Some(flight) = self.in_flight.remove(&guid) {
+                    self.finish_turn(flight, at);
+                    delivered += 1;
+                }
+            }
+            if self.in_flight.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        delivered
+    }
+
+    /// Is this turn owed a "still working" bubble?
+    fn update_due(&self, flight: &InFlight, at: f64) -> bool {
+        let minutes = self.config.task_update_minutes;
+        if minutes <= 0.0 || flight.updates >= self.config.task_max_updates {
+            return false;
+        }
+        // The first is due one interval in, the second two intervals in, and so on — so the updates
+        // are spaced by the interval rather than all landing the moment the cap is reached.
+        flight.seconds_in(at) >= (flight.updates as f64 + 1.0) * minutes * 60.0
+    }
+
+    fn send_update(&mut self, guid: &str, at: f64) {
+        let Some(flight) = self.in_flight.get_mut(guid) else {
+            return;
         };
-        self.stop_typing(entry, ticker);
+        flight.updates += 1;
+        let entry = flight.entry.clone();
+        let seconds = flight.seconds_in(at);
+        // Empty when stop-by-text is switched off, which `progress_line` reads as "do not offer the
+        // instruction".
+        let stop_word = self.config.stop_words.first().cloned().unwrap_or_default();
+        let line = progress_line(&flight.entry.plan, seconds, &stop_word);
+        log(
+            &self.config.log_dir,
+            "info",
+            "progress_update",
+            vec![
+                ("chat", json!(guid)),
+                ("turn", json!(flight.turn_number)),
+                ("update", json!(flight.updates)),
+                ("minutes_in", json!((seconds / 60.0).round())),
+                ("text", json!(clip(&line, 120))),
+            ],
+        );
+        self.send_entry(&entry, &line);
+    }
+
+    /// Deliver the answer a worker came back with. Whether or not a text went out, the turn is
+    /// done: a `NO_REPLY` and a failure line are both answers as far as the loop is concerned.
+    fn finish_turn(&mut self, flight: InFlight, at: f64) {
+        let config = self.config.clone();
+        let guid = flight.entry.chat_guid.clone();
+        let seconds = flight.seconds_in(at);
+        let outcome = flight.joiner.and_then(|joiner| joiner.join().ok());
+        let (result, worked, pulses, typing_reason, typed, panicked) = match outcome {
+            Some(work) => (
+                work.result,
+                work.seconds,
+                work.pulses,
+                work.typing_reason,
+                work.claimed,
+                work.panicked,
+            ),
+            // The worker panicked, or was never started. Either way the thread is gone and this
+            // thread still owes somebody an answer.
+            None => (
+                AgentResult {
+                    text: String::new(),
+                    returncode: 125,
+                    stderr: "the turn's worker thread died".to_string(),
+                    timed_out: false,
+                    cancelled: false,
+                    session_dir: String::new(),
+                },
+                seconds,
+                0,
+                String::new(),
+                false,
+                true,
+            ),
+        };
+        if panicked {
+            // The same event the serial loop logged when a turn blew up, so "the loop is still
+            // alive but that one died" is still one grep away.
+            self.state.stat("errors", 1);
+            log(
+                &config.log_dir,
+                "error",
+                "turn_failed",
+                vec![
+                    ("chat", json!(&guid)),
+                    ("turn", json!(flight.turn_number)),
+                    ("detail", json!(clip(&result.stderr, 200))),
+                ],
+            );
+        }
+        if typed {
+            // The indicator is reported whether or not it worked: zero pulses means Accessibility is
+            // not letting this process type, which is the thing the operator needs to know.
+            log(
+                &config.log_dir,
+                if pulses > 0 { "info" } else { "warn" },
+                "typing_indicator",
+                vec![
+                    ("chat", json!(&guid)),
+                    ("pulses", json!(pulses)),
+                    ("detail", json!(clip(&typing_reason, 200))),
+                ],
+            );
+        }
         let reply = agent::clean_reply(&result.text, &config);
         log(
             &config.log_dir,
-            if result.ok() { "info" } else { "error" },
+            if result.ok() || result.cancelled {
+                "info"
+            } else {
+                "error"
+            },
             "agent",
             vec![
-                ("chat", json!(entry.chat_guid)),
-                ("turn", json!(turn_number)),
+                ("chat", json!(&guid)),
+                ("turn", json!(flight.turn_number)),
                 ("code", json!(result.returncode)),
-                ("seconds", json!(((now() - began) * 10.0).round() / 10.0)),
+                ("seconds", json!((worked * 10.0).round() / 10.0)),
                 ("chars", json!(reply.chars().count())),
                 ("preview", json!(clip(&reply, 160))),
+                ("cancelled", json!(result.cancelled)),
+                ("updates_sent", json!(flight.updates)),
+                ("typing_pulses", json!(pulses)),
+                ("typing", json!(clip(&typing_reason, 120))),
                 (
                     "stderr",
                     json!(if result.ok() {
@@ -841,10 +1320,18 @@ impl Bridge {
                 ),
             ],
         );
+        if result.cancelled {
+            // "stop" was the instruction, so the answer is that it stopped. Not a failure line, and
+            // not an apology: nothing went wrong.
+            self.state.stat("cancelled", 1);
+            let stopped = config.stopped_text.clone();
+            self.send_entry(&flight.entry, &stopped);
+            return;
+        }
         if !result.ok() {
-            let line = self.failure_line(&result, &entry.contact);
-            self.send_entry(entry, &line);
-            return Ok(());
+            let line = self.failure_line(&result, &flight.entry.contact);
+            self.send_entry(&flight.entry, &line);
+            return;
         }
         let folded = reply
             .trim()
@@ -857,69 +1344,54 @@ impl Bridge {
                 "info",
                 "no_reply",
                 vec![
-                    ("chat", json!(entry.chat_guid)),
+                    ("chat", json!(&guid)),
                     ("reason", json!("agent said NO_REPLY")),
                 ],
             );
-            return Ok(());
+            return;
         }
-        self.send_entry(entry, &reply);
-        Ok(())
+        self.send_entry(&flight.entry, &reply);
+    }
+
+    /// Are any turns running? For the loop, for tests, and for `bridge status` via state.json.
+    pub fn has_turns_running(&self) -> bool {
+        !self.in_flight.is_empty()
+    }
+
+    /// Record what is running, so `bridge status` can answer "is it stuck or is it building" from
+    /// another process. Cleared when the last turn comes back.
+    fn publish_running(&mut self, at: f64) {
+        if self.in_flight.is_empty() {
+            self.state.data.running = None;
+            return;
+        }
+        let mut rows: Vec<Value> = self
+            .in_flight
+            .iter()
+            .map(|(guid, flight)| {
+                json!({
+                    "chat": guid,
+                    "contact": flight.entry.contact.name,
+                    "turn": flight.turn_number,
+                    "minutes_in": (flight.seconds_in(at) / 60.0).round(),
+                    "updates_sent": flight.updates,
+                    "plan": clip(&flight.entry.plan, 120),
+                    "cancellable": true,
+                })
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let minutes = |row: &Value| row["minutes_in"].as_f64().unwrap_or(0.0);
+            minutes(b)
+                .partial_cmp(&minutes(a))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        self.state.data.running = Some(Value::Array(rows));
     }
 
     // -- sending -----------------------------------------------------------
 
-    fn start_typing(&self, _entry: &Pending) -> Option<Ticker> {
-        if self.options.dry_run || !self.config.typing_indicator {
-            return None;
-        }
-        Some(Ticker::start(
-            Arc::clone(&self.delivery),
-            self.config.typing_interval,
-            2,
-        ))
-    }
-
-    /// The typing indicator for the length of this turn, or nothing at all.
-    ///
-    /// Two switches, because they cost different things. `typing_placeholder` sends a real message
-    /// and needs no permission; `typing_indicator` drives Messages' own three-dot bubble by pulsing
-    /// the composer, which needs Accessibility and steals the keyboard focus for a moment each
-    /// pulse. The real one wins when both are set, since the placeholder would then be a redundant
-    /// text.
-    fn stop_typing(&mut self, entry: &Pending, ticker: Option<Ticker>) {
-        let Some(ticker) = ticker else {
-            if !self.options.dry_run
-                && !self.config.typing_placeholder.is_empty()
-                && !self.config.typing_indicator
-            {
-                log(
-                    &self.config.log_dir,
-                    "info",
-                    "typing_placeholder",
-                    vec![
-                        ("chat", json!(entry.chat_guid)),
-                        ("text", json!(self.config.typing_placeholder.clone())),
-                    ],
-                );
-                let placeholder = self.config.typing_placeholder.clone();
-                self.send_entry(entry, &placeholder);
-            }
-            return;
-        };
-        let report = ticker.stop();
-        log(
-            &self.config.log_dir,
-            if report.pulses > 0 { "info" } else { "warn" },
-            "typing_indicator",
-            vec![
-                ("chat", json!(entry.chat_guid)),
-                ("pulses", json!(report.pulses)),
-                ("detail", json!(report.reason)),
-            ],
-        );
-    }
-
+    /// Deliver one answer, honouring the rate limit. `text` is already cleaned.
     fn send_entry(&mut self, entry: &Pending, text: &str) {
         if text.is_empty() {
             return;
