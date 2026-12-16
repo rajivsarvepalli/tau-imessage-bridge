@@ -3408,6 +3408,26 @@ mod approvals {
     }
 
     #[test]
+    fn a_paused_operators_thread_still_accepts_a_decision() {
+        // Pausing a thread is "stay quiet about the conversation", not "the operator loses control".
+        // If decisions were swallowed by the pause, pausing a busy thread would also make the
+        // operator unable to say no.
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.bridge
+            .state
+            .pause(OPERATOR_CHAT, 60.0, "operator is busy");
+        h.agent.set_reply("done");
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        assert!(
+            h.kinds().contains(&"ask_approved".to_string()),
+            "the decision was swallowed by the pause: {:?}",
+            h.kinds()
+        );
+    }
+
+    #[test]
     fn an_answered_id_says_what_happened_instead_of_silence() {
         let mut h = Harness::new(capped(GRANT));
         let id = asked(&mut h);
