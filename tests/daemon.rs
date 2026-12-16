@@ -1707,6 +1707,22 @@ fn a_short_answer_is_not_flagged() {
 // -- long-running tasks ---------------------------------------------------
 
 /// Poll until nothing is in flight (or the loop has spun long enough), returning what was answered.
+/// Wait until the harness has recorded `count` turn calls.
+///
+/// A turn runs on its own thread, so the argv is appended a moment after `tick` returns — asserting on
+/// `turn_calls()` immediately races the worker. On a loaded CI runner that race loses often enough to
+/// redden main, and the test then reports "0 calls, expected 1" for a bridge that had in fact started
+/// the turn. Waiting for the call is what the assertion actually means.
+fn wait_for_turn_calls(h: &Harness, count: usize) -> bool {
+    for _ in 0..600 {
+        if h.agent.turn_calls().len() >= count {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
+}
+
 fn run_until_idle(h: &mut Harness) -> usize {
     let mut done = 0;
     for _ in 0..600 {
@@ -2668,6 +2684,10 @@ fn a_scheduled_ask_waits_its_turn_behind_a_running_one() {
     assert!(
         h.bridge.state.data.schedules.iter().any(|row| row.id == id),
         "the ask fired anyway, over the concurrency cap"
+    );
+    assert!(
+        wait_for_turn_calls(&h, 1),
+        "the long turn never reached the harness at all"
     );
     assert_eq!(h.agent.turn_calls().len(), 1);
     run_until_idle(&mut h);
