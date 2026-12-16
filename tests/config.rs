@@ -659,3 +659,182 @@ fn an_explicit_ibridge_config_beats_the_one_that_was_loaded() {
         None
     );
 }
+
+// -- approvals --------------------------------------------------------------
+
+#[test]
+fn approvals_are_off_unless_the_operator_turns_them_on() {
+    let f = fixture(json!({}));
+    assert!(
+        !f.config.approvals_enabled,
+        "a turn must not be able to ask for a wider tool list in a config that never said so"
+    );
+    assert!(f.config.approval_grant_ceiling.is_empty());
+    assert_eq!(f.config.approval_expire_seconds, 1800.0);
+    assert_eq!(f.config.approval_max_open, 5);
+    assert_eq!(f.config.approval_max_open_per_contact, 2);
+}
+
+#[test]
+fn the_approvals_block_is_read() {
+    let f = fixture(json!({"approvals": {
+        "enabled": true,
+        "grant": ["bash", "edit"],
+        "expire_seconds": 90,
+        "max_open": 9,
+        "max_per_contact": 4,
+        "denied_text": "nope",
+        "name_tools_in_refusal": true
+    }}));
+    assert!(f.config.approvals_enabled);
+    assert_eq!(
+        f.config.approval_grant_ceiling,
+        vec!["bash".to_string(), "edit".to_string()]
+    );
+    assert_eq!(f.config.approval_expire_seconds, 90.0);
+    assert_eq!(f.config.approval_max_open, 9);
+    assert_eq!(f.config.approval_max_open_per_contact, 4);
+    assert_eq!(f.config.approval_denied_text, "nope");
+    assert!(f.config.approval_name_tools_in_refusal);
+}
+
+/// An invalid config is loaded through `from_value` directly: the `fixture` helper asserts the config
+/// it writes is valid, which is right for every other test and wrong for one about invalidity.
+fn approvals_config(
+    overrides: serde_json::Value,
+) -> Result<imessage_bridge::config::Config, imessage_bridge::Error> {
+    let mut raw = json!({
+        "identifier": "com.example.bridge-test",
+        "chat_database": "/tmp/chat.db",
+        "contacts": support::contacts(),
+        "approvals": {"enabled": true, "grant": ["bash"]},
+    });
+    if let (Some(base), Some(extra)) = (raw.as_object_mut(), overrides.as_object()) {
+        for (key, value) in extra {
+            // One level deep, so `{"approvals": {"grant": []}}` keeps the `enabled` from the base
+            // rather than quietly dropping the rest of the block — which would make the test assert
+            // about a config nobody would ever write.
+            match (base.get_mut(key), value) {
+                (Some(serde_json::Value::Object(here)), serde_json::Value::Object(there)) => {
+                    for (inner, value) in there {
+                        here.insert(inner.clone(), value.clone());
+                    }
+                }
+                _ => {
+                    base.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+    imessage_bridge::config::Config::from_value(
+        raw,
+        "/tmp/imessage-bridge-approvals.json".to_string(),
+    )
+}
+
+fn approvals_error(overrides: serde_json::Value) -> String {
+    approvals_config(overrides)
+        .expect_err("this config is meant to be refused")
+        .to_string()
+}
+
+#[test]
+fn on_without_a_grant_list_is_a_config_error() {
+    // The feature does nothing with an empty list, and a bridge that silently does nothing is how
+    // somebody ends up waiting for an approval question that was never asked.
+    let error = approvals_error(json!({"approvals": {"enabled": true, "grant": []}}));
+    assert!(
+        error.contains("approvals.grant"),
+        "{error} should name the key"
+    );
+}
+
+#[test]
+fn a_grant_entry_has_to_look_like_a_tool_name() {
+    for bad in [
+        "Bash",
+        "run this",
+        "/bin/bash",
+        "-c",
+        "1234",
+        "",
+        "bash;echo",
+    ] {
+        let error = approvals_error(json!({"approvals": {"grant": [bad]}}));
+        assert!(
+            error.contains("approvals.grant"),
+            "{error} should name the key for {bad:?}"
+        );
+    }
+    // What a tool is actually called in the harness.
+    approvals_ok(json!({"approvals": {"grant": ["bash", "read", "web-fetch", "edit_file"]}}));
+}
+
+#[test]
+fn approvals_need_somebody_to_ask() {
+    let error = approvals_error(json!({"contacts": [], "approvals": {"grant": ["bash"]}}));
+    assert!(
+        error.contains("operator"),
+        "{error} should say what is missing"
+    );
+}
+
+fn approvals_ok(overrides: serde_json::Value) {
+    approvals_config(overrides).expect("this config is meant to load");
+}
+
+#[test]
+fn the_expiry_window_and_caps_are_clamped_not_trusted() {
+    let f = fixture(json!({"approvals": {
+        "enabled": true,
+        "grant": ["bash"],
+        "expire_seconds": 1,
+        "max_open": 10_000,
+        "max_per_contact": 10_000
+    }}));
+    assert_eq!(
+        f.config.approval_expire_seconds, 60.0,
+        "a one-second window is a typo"
+    );
+    assert_eq!(f.config.approval_max_open, 25);
+    assert_eq!(f.config.approval_max_open_per_contact, 10);
+}
+
+#[test]
+fn the_published_example_ships_approvals_off_and_narrow() {
+    // This is the file a fresh clone copies, so it is the shape of the feature most people meet
+    // first. Off: an approval path that widens a tool list should not be on until somebody reads
+    // about it. Narrow: `grant` names exactly one tool, so copying the example does not hand out a
+    // shell to whoever has the phone number.
+    let published =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.json"))
+            .expect("config.example.json");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&published).expect("config.example.json is valid json");
+    let approvals = &parsed["approvals"];
+    assert_eq!(
+        approvals["enabled"].as_bool(),
+        Some(false),
+        "the shipped example must not switch approvals on"
+    );
+    assert_eq!(approvals["grant"].as_array().map(|v| v.len()), Some(1));
+    assert_eq!(approvals["grant"][0], json!("bash"));
+    assert_eq!(approvals["expire_seconds"].as_i64(), Some(1800));
+    // And the example is the README's: a key renamed in one and not the other is a documentation bug
+    // that only shows up when somebody follows the docs and nothing happens.
+    let readme =
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md")).expect("README");
+    for key in [
+        "enabled",
+        "grant",
+        "expire_seconds",
+        "max_open",
+        "max_per_contact",
+    ] {
+        assert!(
+            approvals.get(key).is_some(),
+            "approvals.{key} is in the README table but not the example"
+        );
+        assert!(readme.contains(key), "README lost the {key} row");
+    }
+}

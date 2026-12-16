@@ -20,6 +20,7 @@
 //! itself ships without anyone's name, number, or thread ids in it.
 
 pub mod agent;
+pub mod approval;
 pub mod cli;
 pub mod config;
 pub mod daemon;

@@ -579,9 +579,35 @@ pub struct Config {
     pub schedule_max_active: usize,
     /// What the operator texts to call a task off, whole message, tier=operator only.
     pub stop_words: Vec<String>,
+    /// What the requester is told while the operator decides, for the case where the answer was
+    /// nothing but the ask marker. Without it the correspondent sees a read receipt and silence.
+    pub approval_asking_text: String,
     /// What goes back when a task is called off. Said out loud because silence after "stop" reads
     /// as the bridge ignoring the instruction.
     pub stopped_text: String,
+
+    // -- approvals: a turn asking the operator to widen its tools, once ------
+    /// Off by default. Switching it on means a text from somebody on the allowlist can end up with a
+    /// wider tool list than their tier gives them — with the operator's explicit yes each time, but
+    /// still: a capability that was never configured did not exist before.
+    pub approvals_enabled: bool,
+    /// The only tool names an approval may ever add. Empty with `enabled` is a config error: an
+    /// operator who turns this on without naming what may be granted has not agreed to anything.
+    pub approval_grant_ceiling: Vec<String>,
+    /// How long the operator has to answer. Long enough to be asked at dinner, short enough that a
+    /// request is not still live next week.
+    pub approval_expire_seconds: f64,
+    pub approval_max_open: usize,
+    pub approval_max_open_per_contact: usize,
+    /// Ceiling on the notification's length, in characters, because it is a text message.
+    pub approval_notify_max_chars: usize,
+    /// What the correspondent is told when the operator says no.
+    pub approval_denied_text: String,
+    /// …and when nobody answered.
+    pub approval_expired_text: String,
+    /// Name the refused tools in that message. Useful for the requester ("so I could have had
+    /// `read`?"), and it tells a stranger which ceilings exist.
+    pub approval_name_tools_in_refusal: bool,
 
     pub max_replies_per_hour: i64,
     pub min_seconds_between_turns: f64,
@@ -740,6 +766,7 @@ impl Config {
 
         let agent = raw.obj("agent");
         let task = raw.obj("task");
+        let approvals = raw.obj("approvals");
         let media = raw.obj("media");
         let helpers = raw.obj("helpers");
         let root = paths::install_root();
@@ -924,6 +951,34 @@ impl Config {
             typing_indicator: reply.bool_or("typing_indicator", false),
             typing_interval: reply.f64_or("typing_interval_seconds", 2.5),
 
+            approvals_enabled: approvals.bool_or("enabled", false),
+            approval_grant_ceiling: approvals
+                .list("grant")
+                .into_iter()
+                .filter_map(|entry| entry.as_str().map(str::to_string))
+                .collect(),
+            approval_expire_seconds: approvals
+                .f64_or("expire_seconds", 1800.0)
+                .clamp(60.0, 86_400.0),
+            approval_max_open: approvals.i64_or("max_open", 5).clamp(1, 25) as usize,
+            approval_max_open_per_contact: approvals.i64_or("max_per_contact", 2).clamp(1, 10)
+                as usize,
+            approval_notify_max_chars: approvals.i64_or("notify_max_chars", 480).clamp(120, 3000)
+                as usize,
+            approval_denied_text: approvals.str_or(
+                "denied_text",
+                "The operator said no to that, so I did not do it.",
+            ),
+            approval_expired_text: approvals.str_or(
+                "expired_text",
+                "That needed an OK from the operator and nobody answered in time.",
+            ),
+            approval_name_tools_in_refusal: approvals.bool_or("name_tools_in_refusal", false),
+            approval_asking_text: approvals.str_or(
+                "asking_text",
+                "I have to ask the operator before I can do that. I will pick it up if they say yes.",
+            ),
+
             task_concurrency: task.i64_or("concurrency", 2).clamp(1, 4) as usize,
             schedule_max_active: task.i64_or("max_scheduled", 25).clamp(1, 200) as usize,
             task_update_minutes: task.f64_or("update_minutes", 120.0),
@@ -1028,6 +1083,35 @@ impl Config {
             LINK_POLICIES.contains(&self.links.as_str()),
             &format!("reply.links must be one of {}", LINK_POLICIES.join(", ")),
         )?;
+        // Approvals widen a tool list by text message, so the config has to be unambiguous about what
+        // it may widen to. Turning the feature on with nothing grantable would mean every ask is
+        // refused forever, which looks from the outside like a bridge that ignores requests.
+        if self.approvals_enabled {
+            require(
+                !self.approval_grant_ceiling.is_empty(),
+                "approvals.enabled is true but approvals.grant is empty, so no request could ever be \
+                 granted. Name the tool an operator may approve (`[\"bash\"]`), or set \
+                 approvals.enabled to false.",
+            )?;
+            // One definition of "tool-shaped name", shared with the parser that reads an ask line:
+            // the config must not accept a name the ask grammar would reject, or a grantable tool
+            // could be listed that no turn can ever ask for.
+            for name in &self.approval_grant_ceiling {
+                require(
+                    crate::approval::is_tool_name(name),
+                    &format!(
+                        "approvals.grant entry {name:?} is not a tool name (lowercase letters, \
+                         digits, `-` or `_`)"
+                    ),
+                )?;
+            }
+            require(
+                self.operator_contact().is_some(),
+                "approvals.enabled needs an operator contact to ask. Add one with \"tier\": \
+                 \"operator\".",
+            )?;
+        }
+
         require(
             self.agent_timeout == 0 || self.agent_timeout >= 15,
             "agent.timeout_seconds must be 0 (never time out) or at least 15",
@@ -1185,6 +1269,19 @@ impl Config {
     /// Can the state directory be created and written? A schedule that only this process can see is
     /// worse than an error now: the daemon reads `state.json` on its next poll, and if it cannot get
     /// to the same file, the reminder will simply never arrive.
+    /// Where this config's `state.json` lives — the file the daemon and every `bridge` subcommand
+    /// share. Rehearsals get their own so a dry run can never move a live watermark.
+    pub fn state_path(&self, rehearsal: bool) -> String {
+        Path::new(&self.state_dir)
+            .join(if rehearsal {
+                "dry-run.json"
+            } else {
+                "state.json"
+            })
+            .to_string_lossy()
+            .into_owned()
+    }
+
     pub fn state_dir_is_writable(&self) -> bool {
         if std::fs::create_dir_all(&self.state_dir).is_err() {
             return false;

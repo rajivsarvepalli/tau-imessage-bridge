@@ -740,3 +740,157 @@ fn a_group_that_is_not_allowlisted_cannot_be_scheduled_into() {
     );
     assert!(schedules_of(&f).is_empty());
 }
+
+// -- approvals --------------------------------------------------------------
+
+/// File a request in state, as a turn would. The fixture knows its own state path, so this does not
+/// have to re-read the config.
+fn seed_approval(f: &Fixture, id: &str, tools: &[&str]) {
+    use imessage_bridge::approval::Approval;
+    let mut state = imessage_bridge::state::State::open(&f.config.state_path(false), false);
+    let mut row = Approval::new(
+        support::FRIEND_CHAT,
+        support::FRIEND,
+        "Friend",
+        "",
+        &tools.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        "run the tests",
+        "can you build it?",
+        imessage_bridge::paths::now(),
+        600.0,
+    );
+    row.id = id.into();
+    state.add_approval(row);
+    state.save().expect("save");
+}
+
+fn approvals_of(f: &Fixture) -> Vec<Value> {
+    let out = bridge(&f.path, &["approvals", "--json"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    serde_json::from_str::<Value>(&out.stdout)
+        .expect("json")
+        .get("approvals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn approvals_lists_what_is_waiting() {
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    let out = bridge(&f.path, &["approvals"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("4f2a1b"), "{}", out.stdout);
+    assert!(out.stdout.contains("bash"), "{}", out.stdout);
+    assert!(out.stdout.contains("Friend"), "{}", out.stdout);
+    assert!(out.stdout.contains("bridge approve"), "{}", out.stdout);
+    assert_eq!(approvals_of(&f).len(), 1);
+}
+
+#[test]
+fn approvals_says_when_the_feature_is_off() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["approvals"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("approvals are off"), "{}", out.stdout);
+}
+
+#[test]
+fn approving_from_the_command_line_leaves_the_running_to_the_loop() {
+    // The CLI writes the decision and stops. One process starts turns and writes state; two would
+    // double-deliver, and a grant run from a shell would skip the rate limits.
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    let out = bridge(&f.path, &["approve", "4f2a1b"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("Approved 4f2a1b"), "{}", out.stdout);
+    assert!(out.stdout.contains("next poll"), "{}", out.stdout);
+    assert!(approvals_of(&f).is_empty(), "it is no longer open");
+    let out = bridge(&f.path, &["approvals", "--all", "--json"]);
+    let rows: Vec<Value> = serde_json::from_str::<Value>(&out.stdout).unwrap()["approvals"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(rows[0]["status"], "approved", "{}", rows[0]);
+    assert_eq!(rows[0]["by"], "bridge approve", "{}", rows[0]);
+}
+
+#[test]
+fn a_prefix_works_and_an_ambiguous_one_does_not() {
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash", "edit"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    let out = bridge(&f.path, &["approve", "4f2"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+
+    let g = fixture(json!({"approvals": {"enabled": true, "grant": ["bash", "edit"]}}));
+    seed_approval(&g, "4f2a1b", &["bash"]);
+    seed_approval(&g, "4f9999", &["edit"]);
+    let out = bridge(&g.path, &["approve", "4f"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("longer id"), "{}", out.stderr);
+    assert_eq!(
+        approvals_of(&g).len(),
+        2,
+        "an ambiguous prefix must not grant either of them"
+    );
+}
+
+#[test]
+fn an_unknown_id_says_so_and_changes_nothing() {
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    let out = bridge(&f.path, &["approve", "deadbe"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("No open request"), "{}", out.stderr);
+    assert!(out.stderr.contains("bridge approvals"), "{}", out.stderr);
+    assert_eq!(approvals_of(&f).len(), 1);
+}
+
+#[test]
+fn approving_everything_at_once_is_refused() {
+    // `deny all` is a reasonable end to an evening. `approve all` hands tools to threads the operator
+    // has not read, which is the opposite of what an approval is for.
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    let out = bridge(&f.path, &["approve", "all"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("not a thing"), "{}", out.stderr);
+    assert_eq!(approvals_of(&f).len(), 1, "it stayed open");
+}
+
+#[test]
+fn denying_all_settles_every_open_request() {
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash", "edit"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    seed_approval(&f, "9c0d11", &["edit"]);
+    let out = bridge(&f.path, &["deny", "all"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    assert!(out.stdout.contains("Denied 2"), "{}", out.stdout);
+    assert!(approvals_of(&f).is_empty());
+}
+
+#[test]
+fn a_denial_from_the_command_line_is_attributed_to_the_machine() {
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    let out = bridge(&f.path, &["deny", "4f2a1b"]);
+    assert_eq!(out.code, 0, "{}{}", out.stdout, out.stderr);
+    let out = bridge(&f.path, &["approvals", "--all", "--json"]);
+    let rows = serde_json::from_str::<Value>(&out.stdout).unwrap()["approvals"]
+        .as_array()
+        .cloned()
+        .unwrap();
+    assert_eq!(rows[0]["status"], "denied", "{}", rows[0]);
+    assert_eq!(rows[0]["by"], "bridge deny", "{}", rows[0]);
+}
+
+#[test]
+fn approving_twice_says_it_was_already_answered() {
+    let f = fixture(json!({"approvals": {"enabled": true, "grant": ["bash"]}}));
+    seed_approval(&f, "4f2a1b", &["bash"]);
+    assert_eq!(bridge(&f.path, &["approve", "4f2a1b"]).code, 0);
+    let out = bridge(&f.path, &["approve", "4f2a1b"]);
+    assert_eq!(out.code, 2, "{}{}", out.stdout, out.stderr);
+    assert!(out.stderr.contains("No open request"), "{}", out.stderr);
+}

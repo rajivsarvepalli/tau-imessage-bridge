@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use serde_json::{Value, json};
 
 use crate::agent::{self, AgentResult, Harness, Turn};
+use crate::approval::{self, Ask};
 use crate::config::{Config, Contact, Group};
 use crate::db::{self, ChatStore, Msg};
 use crate::exec::Cancel;
@@ -135,6 +136,15 @@ impl Ticker {
         }
         handle.join().unwrap_or_default()
     }
+}
+
+/// What the loop made of an operator's message in their own thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalAnswer {
+    /// It answered a request; the message is the bridge's business and never reaches a model.
+    Handled,
+    /// It was not an answer to a request. Carry on as though nothing happened.
+    NotADecision,
 }
 
 /// Why a message in a group should get a reply, or `None` when it should not.
@@ -990,6 +1000,657 @@ impl Bridge {
         sent
     }
 
+    /// Is this the operator's own thread — the one approvals are delivered to, and the only one a
+    /// decision is accepted from?
+    ///
+    /// Deciding where the request came from would be the convenience version: the operator replies to
+    /// the notification, so the reply lands in their thread. Accepting `ok 4f2a` from any thread is
+    /// how a forwarded screenshot becomes permission.
+    fn is_operator_chat(&self, chat_guid: &str) -> bool {
+        if chat_guid.is_empty() {
+            return false;
+        }
+        self.config
+            .operator_chat_guids()
+            .iter()
+            .any(|guid| !guid.is_empty() && crate::config::same_chat_guid(guid, chat_guid))
+    }
+
+    /// Handle `ok <id>` / `no <id>` / `approvals` from the operator's thread.
+    ///
+    /// `NotADecision` means the text was not an answer to a request and the message goes on to be a
+    /// normal turn. That is what keeps "ok that's fine, but also…" ordinary conversation rather than a
+    /// half-parsed command, and it is why a bare `ok` with nothing waiting is not an error.
+    fn answer_approval(&mut self, text: &str, at: f64) -> ApprovalAnswer {
+        use approval::{Decision, DenyWhich, NoMatch, Status};
+        let decision = approval::parse_decision(text);
+        if decision == Decision::NotADecision {
+            return ApprovalAnswer::NotADecision;
+        }
+        let open = self.state.open_approvals();
+        let reply: Option<String>;
+        match decision {
+            Decision::List => {
+                self.state.stat("ask_listed", 1);
+                reply = Some(if open.is_empty() {
+                    "Nothing is waiting for approval.".to_string()
+                } else {
+                    let lines: Vec<String> = open
+                        .iter()
+                        .map(|row| {
+                            format!(
+                                "{} — {} wants {} ({})",
+                                row.id,
+                                row.contact,
+                                row.tools.join(","),
+                                row.time_left()
+                            )
+                        })
+                        .collect();
+                    format!("{} waiting:\n{}", lines.len(), lines.join("\n"))
+                });
+            }
+            Decision::Approve(want) => {
+                let row = match approval::resolve(&want, &open) {
+                    Ok(row) => row,
+                    Err(NoMatch::NoneOpen) if want.is_none() => {
+                        // "ok" is a word. With nothing waiting it is conversation.
+                        return ApprovalAnswer::NotADecision;
+                    }
+                    Err(err) => {
+                        self.state.stat("ask_unmatched", 1);
+                        return self.approval_reply(&err.reply());
+                    }
+                };
+                let id = row.id.clone();
+                let asked_for = row.tools.join(", ");
+                let requester = row.contact.clone();
+                match self
+                    .state
+                    .decide_approval(&id, Status::Approved, "operator", at)
+                {
+                    Some(row) => {
+                        self.state.stat("asks_approved", 1);
+                        log(
+                            &self.config.log_dir,
+                            "info",
+                            "ask_approved",
+                            vec![
+                                ("id", json!(id)),
+                                ("chat", json!(row.chat)),
+                                ("tools", json!(asked_for.clone())),
+                                ("waited", json!((at - row.asked).round() as i64)),
+                            ],
+                        );
+                        reply = Some(format!(
+                            "Approved {id}: {asked_for} for {requester}. Running it now."
+                        ));
+                    }
+                    None => reply = Some(format!("{id} was already answered or has lapsed.")),
+                }
+            }
+            Decision::Deny(which) => {
+                let ids: Vec<String> = match which {
+                    DenyWhich::All => open.iter().map(|row| row.id.clone()).collect(),
+                    DenyWhich::One(want) => match approval::resolve(&want, &open) {
+                        Ok(row) => vec![row.id],
+                        Err(NoMatch::NoneOpen) if want.is_none() => {
+                            return ApprovalAnswer::NotADecision;
+                        }
+                        Err(err) => return self.approval_reply(&err.reply()),
+                    },
+                };
+                if ids.is_empty() {
+                    return self.approval_reply("Nothing is waiting for approval.");
+                }
+                let mut settled: Vec<approval::Approval> = Vec::new();
+                for id in &ids {
+                    if let Some(row) =
+                        self.state
+                            .decide_approval(id, Status::Denied, "operator", at)
+                    {
+                        settled.push(row);
+                    }
+                }
+                self.state.stat("asks_denied", settled.len() as i64);
+                for row in &settled {
+                    log(
+                        &self.config.log_dir,
+                        "info",
+                        "ask_denied",
+                        vec![("id", json!(row.id)), ("chat", json!(row.chat))],
+                    );
+                    let body = approval::refused_text(&self.config, row);
+                    self.tell_requester(row, &body, at);
+                }
+                reply = Some(format!("Denied {}.", ids.join(", ")));
+            }
+            Decision::NotADecision => return ApprovalAnswer::NotADecision,
+        }
+        match reply {
+            Some(body) => self.approval_reply(&body),
+            None => ApprovalAnswer::NotADecision,
+        }
+    }
+
+    /// Answer the operator in their own thread.
+    fn approval_reply(&mut self, body: &str) -> ApprovalAnswer {
+        let Some(target) = self.operator_target() else {
+            return ApprovalAnswer::Handled;
+        };
+        self.send_entry(&target, body);
+        ApprovalAnswer::Handled
+    }
+
+    /// Tell the thread that asked what became of it: the operator said no, or never answered.
+    ///
+    /// This is a fixed sentence from the config rather than a model call. "The operator said no" is
+    /// the whole truth, it costs nothing, and a model asked to explain a refusal will pad it out,
+    /// apologise, or — worse — suggest a way round it.
+    fn tell_requester(&mut self, row: &approval::Approval, body: &str, at: f64) -> bool {
+        let body = body.to_string();
+        if body.is_empty() {
+            return false;
+        }
+        let Some(mut contact) = self.config.contact_for(&row.handle, &row.chat).cloned() else {
+            return false;
+        };
+        if !row.group.is_empty() {
+            contact.group_chat = row.chat.clone();
+        }
+        let mut entry = Pending::new(&row.chat, contact, &row.handle, at);
+        entry.group = row.group.clone();
+        entry.messages.push(Msg {
+            chat_guid: row.chat.clone(),
+            handle: row.handle.clone(),
+            text: body.clone(),
+            ..Default::default()
+        });
+        if let Some(existing) = self
+            .state
+            .data
+            .approvals
+            .iter_mut()
+            .find(|item| item.id == row.id)
+        {
+            existing.told_at = at;
+        }
+        self.send_entry(&entry, &body)
+    }
+
+    /// A turn's answer asked for a capability its tier did not give it. File it, or say why not.
+    ///
+    /// Four things stop a request being filed, and each gets its own log line because they need
+    /// different fixes: the feature is off, the tool asked for is outside `approvals.grant`, the
+    /// ask names nothing the tier does not already have, or the queue is full. Nothing here ever
+    /// *runs* anything — filing a request is the only effect an `ASK` line can have, and the
+    /// operator is the only one who can move it from there.
+    fn file_approval_ask(&mut self, entry: &Pending, ask: &Ask, request: &str, at: f64) {
+        let config = &self.config;
+        if !config.approvals_enabled {
+            self.state.stat("ask_ignored", 1);
+            log(
+                &config.log_dir,
+                "info",
+                "ask_ignored",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("tools", json!(ask.tools.join(","))),
+                    ("reason", json!("approvals.enabled is false")),
+                ],
+            );
+            return;
+        }
+        let granted = match approval::widen(
+            &config.tools_for(&entry.contact),
+            &ask.tools,
+            &config.approval_grant_ceiling,
+        ) {
+            Some(tools) => tools,
+            None => {
+                // Either the tool is not something an approval may ever add, or the tier already has
+                // it and the ask was pointless. Both are a config/harness mismatch, not an attack.
+                self.state.stat("ask_refused", 1);
+                log(
+                    &config.log_dir,
+                    "warn",
+                    "ask_refused",
+                    vec![
+                        ("chat", json!(entry.chat_guid)),
+                        ("tools", json!(ask.tools.join(","))),
+                        (
+                            "granted_ceiling",
+                            json!(config.approval_grant_ceiling.join(",")),
+                        ),
+                        (
+                            "reason",
+                            json!(if config.approval_grant_ceiling.is_empty() {
+                                "approvals.grant names nothing, so nothing may be granted"
+                            } else {
+                                "outside approvals.grant, or already allowed by the tier"
+                            }),
+                        ),
+                    ],
+                );
+                return;
+            }
+        };
+        let open = self.state.open_approvals();
+        if let Some(existing) = open
+            .iter()
+            .find(|row| row.same_ask(&entry.chat_guid, &ask.tools))
+        {
+            // Same thread, same capability, still waiting: one notification is enough, and the
+            // operator answering it will cover both messages.
+            log(
+                &config.log_dir,
+                "info",
+                "ask_merged",
+                vec![
+                    ("id", json!(existing.id)),
+                    ("chat", json!(entry.chat_guid)),
+                    ("tools", json!(ask.tools.join(","))),
+                ],
+            );
+            return;
+        }
+        if open.len() >= config.approval_max_open {
+            self.state.stat("ask_full", 1);
+            log(
+                &config.log_dir,
+                "warn",
+                "ask_full",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("open", json!(open.len())),
+                    ("cap", json!(config.approval_max_open)),
+                ],
+            );
+            return;
+        }
+        if !entry.handle.is_empty()
+            && self.state.open_from_handle(&entry.handle) >= config.approval_max_open_per_contact
+        {
+            self.state.stat("ask_full", 1);
+            log(
+                &config.log_dir,
+                "warn",
+                "ask_full",
+                vec![
+                    ("chat", json!(entry.chat_guid)),
+                    ("handle", json!(entry.handle)),
+                    ("cap", json!(config.approval_max_open_per_contact)),
+                ],
+            );
+            return;
+        }
+        let mut row = approval::Approval::new(
+            &entry.chat_guid,
+            &entry.handle,
+            &entry.contact.name,
+            &entry.group,
+            &ask.tools,
+            &ask.why,
+            request,
+            at,
+            config.approval_expire_seconds,
+        );
+        row.granted = granted;
+        if !self.state.add_approval(row.clone()) {
+            log(
+                &config.log_dir,
+                "info",
+                "ask_merged",
+                vec![("id", json!(row.id)), ("chat", json!(row.chat))],
+            );
+            return;
+        }
+        self.state.stat("asks", 1);
+        log(
+            &config.log_dir,
+            "info",
+            "ask_filed",
+            vec![
+                ("id", json!(row.id)),
+                ("chat", json!(row.chat)),
+                ("handle", json!(row.handle)),
+                ("tools", json!(row.tools.join(","))),
+                ("why", json!(clip(&row.why, 120))),
+                ("expires", json!(crate::schedule::clock(row.expires))),
+            ],
+        );
+        self.notify_operator(row, at);
+        let _ = self.state.save();
+    }
+
+    /// Put the request in front of the operator, in their own thread.
+    ///
+    /// The hourly budget holds a notification rather than dropping it: an approval nobody was told
+    /// about is indistinguishable from one that was never asked. `notified_at` stays 0 until the send
+    /// actually goes, so the next tick tries again.
+    fn notify_operator(&mut self, row: approval::Approval, at: f64) {
+        let Some(target) = self.operator_target() else {
+            self.state.stat("ask_undeliverable", 1);
+            log(
+                &self.config.log_dir,
+                "warn",
+                "ask_undeliverable",
+                vec![
+                    ("id", json!(row.id)),
+                    (
+                        "reason",
+                        json!("no operator thread on the allowlist to ask in"),
+                    ),
+                ],
+            );
+            return;
+        };
+        if self.paused(&target.chat_guid, at) {
+            log(
+                &self.config.log_dir,
+                "info",
+                "ask_held",
+                vec![("id", json!(row.id)), ("chat", json!(target.chat_guid))],
+            );
+            return;
+        }
+        if self.state.replies_last_hour(&target.chat_guid)
+            >= self.config.max_replies_per_hour as usize
+        {
+            log(
+                &self.config.log_dir,
+                "info",
+                "ask_held",
+                vec![
+                    ("id", json!(row.id)),
+                    ("chat", json!(target.chat_guid)),
+                    (
+                        "reason",
+                        json!("the operator thread's hourly budget is spent"),
+                    ),
+                ],
+            );
+            return;
+        }
+        let text = row.notification(&self.config);
+        // An attempt is being made, so note the time: the retry pass uses this to keep a bridge whose
+        // delivery is broken from queueing a fresh copy every couple of seconds. A request merely
+        // *held* (paused thread, spent budget) returns before here and stays eligible immediately.
+        let key = format!("approval:{}", row.id);
+        self.state.mark_notice(&key);
+        // Only mark it notified if the message actually went. `send_entry` says so, and the difference
+        // matters: a request flagged as notified will never be retried, so the operator would never be
+        // told and the ask would lapse as though it had been answered.
+        if self.send_entry(&target, &text) {
+            if let Some(existing) = self
+                .state
+                .data
+                .approvals
+                .iter_mut()
+                .find(|item| item.id == row.id)
+            {
+                existing.notified_at = crate::paths::now();
+            }
+        }
+    }
+
+    /// The operator's own thread as a send target.
+    ///
+    /// The guid comes from the store when it can (`find_direct_chat`), because that is the only
+    /// address `chat id …` accepts; the handle is what `send.applescript` falls back to. Both are
+    /// already assembled for the unlisted-sender notice, so approvals ask the same place that
+    /// already works rather than inventing a second idea of where the operator lives.
+    fn operator_target(&self) -> Option<Pending> {
+        let contact = self.config.operator_contact()?.clone();
+        let (chat_guid, handle) = self
+            .operator_targets()
+            .into_iter()
+            .find(|(guid, _)| !guid.is_empty())
+            .or_else(|| self.operator_targets().into_iter().next())
+            .filter(|(_, handle)| !handle.is_empty())?;
+        // No thread in the store yet: addressing by handle sends it as a new message.
+        let guid = if chat_guid.is_empty() {
+            format!(";-;{handle}")
+        } else {
+            chat_guid
+        };
+        let mut entry = Pending::new(&guid, contact, &handle, crate::paths::now());
+        entry.messages.push(Msg {
+            handle: handle.clone(),
+            text: "approval request".into(),
+            ..Default::default()
+        });
+        Some(entry)
+    }
+
+    /// Anything the operator has been told about that never got an answer?
+    ///
+    /// Lapsing quietly is the failure this avoids: the correspondent is still waiting for the build,
+    /// and nobody told them the ask died. One line from the config, no model call.
+    fn expire_approvals(&mut self, at: f64) {
+        let lapsed = self.state.expire_approvals(at);
+        for row in lapsed {
+            self.state.stat("asks_expired", 1);
+            let body = self.config.approval_expired_text.clone();
+            if !body.is_empty() && !self.paused(&row.chat, at) {
+                self.tell_requester(&row, &body, at);
+            }
+            if !body.is_empty() && self.paused(&row.chat, at) {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "ask_expired_held",
+                    vec![("id", json!(row.id)), ("chat", json!(row.chat))],
+                );
+            }
+            log(
+                &self.config.log_dir,
+                "info",
+                "ask_expired",
+                vec![
+                    ("id", json!(row.id)),
+                    ("chat", json!(row.chat)),
+                    ("tools", json!(row.tools.join(","))),
+                    ("asked_ago", json!((at - row.asked).round() as i64)),
+                ],
+            );
+        }
+    }
+
+    /// Retry the notifications that could not go when the ask happened.
+    fn retry_approval_notices(&mut self, at: f64) {
+        let waiting: Vec<approval::Approval> = self
+            .state
+            .data
+            .approvals
+            .iter()
+            .filter(|row| row.status == approval::Status::Open && row.notified_at == 0.0)
+            .cloned()
+            .collect();
+        // At most one attempt per request every two minutes. Only un-notified rows are picked up, so
+        // this cannot double-send once a notification lands — but when delivery is failing outright
+        // (no AppleScript, Messages not running) it would otherwise queue a fresh retry item on every
+        // two-second tick, and the retry queue is capped: the notification would push out the real
+        // replies that are waiting in it.
+        for row in waiting {
+            let key = format!("approval:{}", row.id);
+            if at - self.state.last_notice(&key) < 120.0 {
+                continue; // an attempt already went out very recently; do not stampede the queue
+            }
+            self.notify_operator(row, at);
+        }
+    }
+
+    /// Run the turns the operator has approved, one per approval.
+    ///
+    /// Approval is not execution: the widened turn goes through the same thread machinery as any
+    /// other, so it is bounded by the concurrency slots, the hourly budget, the pause, and the
+    /// stop-word like everything else. What differs is one field — the tools this turn's argv gets.
+    fn deliver_approvals(&mut self, at: f64) -> usize {
+        let approved = self.state.approved_approvals();
+        let mut started = 0usize;
+        for row in approved {
+            if self.in_flight.contains_key(&row.chat) {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "approved_held",
+                    vec![
+                        ("id", json!(row.id)),
+                        ("reason", json!("a turn is already running there")),
+                    ],
+                );
+                continue;
+            }
+            if self.in_flight.len() >= self.config.task_concurrency {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "approved_held",
+                    vec![
+                        ("id", json!(row.id)),
+                        ("reason", json!("every turn slot is busy")),
+                    ],
+                );
+                continue;
+            }
+            if self.paused(&row.chat, at) {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "approved_held",
+                    vec![
+                        ("id", json!(row.id)),
+                        ("reason", json!("the thread is paused")),
+                    ],
+                );
+                continue;
+            }
+            // An approval is a turn, not a bypass: it waits behind whatever else this thread is
+            // doing, on the same spacing rule every other turn obeys.
+            let gap = at - self.last_turn.get(&row.chat).copied().unwrap_or(0.0);
+            if gap < self.config.min_seconds_between_turns {
+                log(
+                    &self.config.log_dir,
+                    "info",
+                    "approved_held",
+                    vec![
+                        ("id", json!(row.id)),
+                        ("reason", json!("the thread is inside its minimum turn gap")),
+                        (
+                            "seconds_left",
+                            json!((self.config.min_seconds_between_turns - gap).round() as i64),
+                        ),
+                    ],
+                );
+                continue;
+            }
+            let Some(mut contact) = self.config.contact_for(&row.handle, &row.chat).cloned() else {
+                // Off the allowlist since the ask. A grant is not a way to stay in a conversation
+                // somebody has left. `settle`, not `decide_approval`: this row is already approved,
+                // and an unsettled one would be re-examined on every tick.
+                self.state
+                    .settle(&row.id, approval::Status::Denied, "contact removed", at);
+                self.state.stat("ask_dropped_contact", 1);
+                log(
+                    &self.config.log_dir,
+                    "warn",
+                    "ask_dropped",
+                    vec![
+                        ("id", json!(row.id)),
+                        ("reason", json!("the asker is no longer on the allowlist")),
+                    ],
+                );
+                continue;
+            };
+            // Recomputed from the config that exists *now*, not the `granted` stored at ask time: if
+            // the operator tightened a tier or the grant list between the ask and the yes, the yes
+            // covers less than it appeared to, and the safe reading is to refuse rather than run the
+            // wider of the two.
+            let granted = match approval::widen(
+                &self.config.tools_for(&contact),
+                &row.tools,
+                &self.config.approval_grant_ceiling,
+            ) {
+                Some(tools) => tools,
+                None => {
+                    // The config moved under the approval between the ask and the answer. Refusing to
+                    // widen is the only safe reading of that: the operator approved a set of names,
+                    // and this turn cannot run a superset of what they read.
+                    //
+                    // Closed directly rather than through `decide_approval`, which only settles *open*
+                    // rows: this one is approved, and leaving it approved would retry it on every tick
+                    // and fill the log with the same refusal forever.
+                    self.state
+                        .settle(&row.id, approval::Status::Denied, "config changed", at);
+                    log(
+                        &self.config.log_dir,
+                        "warn",
+                        "ask_stale",
+                        vec![
+                            ("id", json!(row.id)),
+                            ("tools", json!(row.tools.join(","))),
+                            (
+                                "reason",
+                                json!("no longer grantable under the current config"),
+                            ),
+                        ],
+                    );
+                    continue;
+                }
+            };
+            if contact.in_group() || !row.group.is_empty() {
+                contact.group_chat = row.chat.clone();
+            }
+            contact.tools = Some(granted.clone());
+            let prompt = agent::build_approval_prompt(&self.config, &contact, &row, &granted);
+            let turn_number = self.state.bump(&row.chat, "turns");
+            let mut pending = Pending::new(&row.chat, contact.clone(), &row.handle, at);
+            pending.group = row.group.clone();
+            pending.addressed = format!("approved:{}", row.id);
+            pending.messages.push(Msg {
+                chat_guid: row.chat.clone(),
+                handle: row.handle.clone(),
+                text: row.request.clone(),
+                ..Default::default()
+            });
+            let prepared = PreparedTurn {
+                chat_guid: row.chat.clone(),
+                contact,
+                prompt,
+                turn_number,
+                // The session is the point of an approval: the earlier turn did the thinking, and the
+                // widened one continues it rather than starting over.
+                continue_session: turn_number > 1,
+                plan: String::new(),
+                fake_reply: self.options.fake_reply.clone(),
+                typing_indicator: false,
+                typing_interval: self.config.typing_interval,
+            };
+            self.state.mark_approval_run(&row.id, at);
+            self.state.stat("asks_granted", 1);
+            self.last_turn.insert(row.chat.clone(), at);
+            self.spawn(pending, prepared);
+            started += 1;
+            log(
+                &self.config.log_dir,
+                "info",
+                "ask_granted",
+                vec![
+                    ("id", json!(row.id)),
+                    ("chat", json!(row.chat)),
+                    ("tools", json!(row.tools.join(","))),
+                    ("turn", json!(turn_number)),
+                    ("waited", json!((at - row.asked).round() as i64)),
+                ],
+            );
+        }
+        if started > 0 {
+            let _ = self.state.save();
+        }
+        started
+    }
+
     /// One pass of the loop. Public because `bridge once` and any embedder call it directly.
     pub fn tick(
         &mut self,
@@ -1025,6 +1686,8 @@ impl Bridge {
         // and "no messages can arrive" is exactly when a scheduled send matters most.
         let mut sent = self.reap_in_flight(at);
         sent += self.fire_schedules(at);
+        self.expire_approvals(at);
+        self.retry_approval_notices(at);
         sent += self.flush_retries(at);
         if self.store.is_none() {
             self.open()?;
@@ -1040,6 +1703,11 @@ impl Bridge {
         // What `due_turns` started is not what this tick finished: a turn delivered on a later poll
         // is counted there, so a caller summing ticks counts each answer once.
         let _started = self.due_turns(pending, at);
+        // After `collect`, not before: the operator's `ok 4f2a1b` arrives *in* this tick's inbound
+        // pass, and an approval that waits for the next poll to be noticed is a turn that visibly
+        // stalls. It still only runs where the thread has room — the concurrency slots, the pause and
+        // the hourly budget are all checked here as they are for any other turn.
+        sent += self.deliver_approvals(at);
         if once {
             // `bridge once` has nowhere to come back to, so it waits for the turns it started.
             sent += self.drain_in_flight();
@@ -1181,6 +1849,16 @@ impl Bridge {
                     ("attachments", json!(msg.attachments.len())),
                 ],
             );
+            // An answer to an approval is the bridge's own bookkeeping, not a message for the next
+            // turn: `ok 4f2a1b` answered by a model is a paragraph about what it would do with bash.
+            // Narrow match, operator tier, operator's own thread only.
+            if self.config.approvals_enabled
+                && contact.tier == "operator"
+                && self.is_operator_chat(&msg.chat_guid)
+                && self.answer_approval(&msg.text, at) == ApprovalAnswer::Handled
+            {
+                continue;
+            }
             // "stop" in a thread whose task is still running is an instruction to the bridge, not a
             // question for the next turn. Only the operator can call a task off, and only with the
             // whole message: "stop by 5" stays a question about a time.
@@ -1643,6 +2321,9 @@ impl Bridge {
         // those truncate, and a path cut at a sentence boundary is a file that does not exist.
         let (body, wanted, dropped_files) =
             agent::split_attachments(&result.text, config.max_outbound_files);
+        // An `ASK tools | why` line is a request to the operator, not part of the answer, so it comes
+        // out here too — before cleaning, which truncates, and half a tool list is worth nothing.
+        let (body, ask, dropped_asks) = approval::split_asks(&body);
         let reply = agent::clean_reply(&body, &config);
         log(
             &config.log_dir,
@@ -1673,6 +2354,18 @@ impl Bridge {
                 ),
             ],
         );
+        if dropped_asks > 0 {
+            log(
+                &config.log_dir,
+                "warn",
+                "ask_malformed",
+                vec![
+                    ("chat", json!(&guid)),
+                    ("dropped", json!(dropped_asks)),
+                    ("form", json!("ASK <tool,tool> | why")),
+                ],
+            );
+        }
         if result.cancelled {
             // "stop" was the instruction, so the answer is that it stopped. Not a failure line, and
             // not an apology: nothing went wrong.
@@ -1685,6 +2378,28 @@ impl Bridge {
             let line = self.failure_line(&result, &flight.entry.contact);
             self.send_entry(&flight.entry, &line);
             return;
+        }
+        // The ask is handled here, after the cancelled and failed returns: a turn that was stopped,
+        // or that never got an answer back, has not asked for anything. `ASK` lines are still stripped
+        // from the text above either way, so a marker can never reach a correspondent.
+        if let Some(ask) = &ask {
+            if config.approvals_enabled && reply.trim().is_empty() {
+                // Nothing but the marker. `NO_REPLY` means say nothing; an ask does not, because the
+                // requester is now waiting on something — so this is the one empty-answer case that
+                // speaks, and it speaks before the no-reply check below can swallow it.
+                let line = config.approval_asking_text.clone();
+                self.send_entry(&flight.entry, &line);
+            }
+            let asked_for: Vec<String> = flight
+                .entry
+                .messages
+                .iter()
+                .map(|msg| msg.text.clone())
+                .collect();
+            self.file_approval_ask(&flight.entry, ask, &asked_for.join(" / "), at);
+            if reply.trim().is_empty() {
+                return;
+            }
         }
         let folded = reply
             .trim()
@@ -1880,9 +2595,10 @@ impl Bridge {
     // -- sending -----------------------------------------------------------
 
     /// Deliver one answer, honouring the rate limit. `text` is already cleaned.
-    fn send_entry(&mut self, entry: &Pending, text: &str) {
+    /// Deliver an answer (or a notice) to a thread. `true` when at least one bubble went out.
+    fn send_entry(&mut self, entry: &Pending, text: &str) -> bool {
         if text.is_empty() {
-            return;
+            return false;
         }
         if self.state.replies_last_hour(&entry.chat_guid)
             >= self.config.max_replies_per_hour as usize
@@ -1896,7 +2612,7 @@ impl Bridge {
                     ("text", json!(clip(text, 120))),
                 ],
             );
-            return;
+            return false;
         }
         // Brevity is enforced rather than hoped for: an answer past the target gets one sessionless
         // call whose only job is to cut it. Every failure mode sends the long answer instead, because
@@ -1947,8 +2663,9 @@ impl Bridge {
                     vec![("chat", json!(entry.chat_guid)), ("text", json!(part))],
                 );
             }
-            return;
+            return true;
         }
+        let mut delivered = false;
         for part in parts {
             let outcome = self
                 .delivery
@@ -1967,11 +2684,12 @@ impl Bridge {
                 );
                 self.state
                     .queue_retry(&entry.chat_guid, &part, &entry.handle, &outcome.detail);
-                return;
+                return false;
             }
             self.state.note_send(&entry.chat_guid, &part);
             self.state.record_reply(&entry.chat_guid);
             self.state.stat("replies", 1);
+            delivered = true;
             log(
                 &self.config.log_dir,
                 "info",
@@ -1984,6 +2702,7 @@ impl Bridge {
             );
         }
         let _ = self.state.save();
+        delivered
     }
 
     /// Apply a rewind request written by `bridge rewind`.

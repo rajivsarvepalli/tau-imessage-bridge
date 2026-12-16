@@ -425,3 +425,217 @@ fn dead_pid() -> u32 {
     let _ = child.wait();
     pid
 }
+
+// -- approvals --------------------------------------------------------------
+
+use imessage_bridge::approval::{Approval, Status};
+
+fn ask(id: &str, tools: &[&str], chat: &str, asked: f64) -> Approval {
+    let mut row = Approval::new(
+        chat,
+        "+15551234567",
+        "Friend",
+        "",
+        &tools.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+        "because",
+        "the thing",
+        asked,
+        600.0,
+    );
+    row.id = id.into();
+    row
+}
+
+#[test]
+fn an_approval_round_trips_through_the_state_file() {
+    let (_dir, path) = fresh_state("approvals");
+    let mut state = State::open(&path, false);
+    assert!(state.add_approval(ask("aaaaaa", &["bash"], "c1", 100.0)));
+    state.save().expect("save");
+    let again = State::open(&path, false);
+    let open = again.open_approvals();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].id, "aaaaaa");
+    assert_eq!(open[0].tools, vec!["bash".to_string()]);
+    assert_eq!(open[0].status, Status::Open);
+    assert_eq!(open[0].expires, 700.0);
+}
+
+#[test]
+fn a_state_file_from_before_approvals_still_reads() {
+    // Upgrading must not be a rewrite: the file is written by the daemon and read by the CLI, and a
+    // missing key has to mean "nothing waiting", not "unreadable".
+    let (_dir, path) = fresh_state("approvals-old");
+    std::fs::write(
+        &path,
+        r#"{"watermarks": {"c1": 5}, "sends": [], "stats": {"replies": 2}}"#,
+    )
+    .expect("write");
+    let state = State::open(&path, false);
+    assert!(state.open_approvals().is_empty());
+    assert_eq!(state.watermark("c1"), 5);
+}
+
+#[test]
+fn the_same_request_is_not_filed_twice() {
+    let (_dir, path) = fresh_state("approvals-dupe");
+    let mut state = State::open(&path, false);
+    assert!(state.add_approval(ask("aaaaaa", &["bash"], "c1", 100.0)));
+    assert!(
+        !state.add_approval(ask("aaaaaa", &["bash"], "c1", 100.0)),
+        "a second copy of the same id is refused, not appended"
+    );
+    assert_eq!(state.open_approvals().len(), 1);
+}
+
+#[test]
+fn open_requests_come_back_oldest_first() {
+    let (_dir, path) = fresh_state("approvals-order");
+    let mut state = State::open(&path, false);
+    state.add_approval(ask("bbbbbb", &["bash"], "c1", 200.0));
+    state.add_approval(ask("aaaaaa", &["edit"], "c2", 100.0));
+    let ids: Vec<String> = state
+        .open_approvals()
+        .into_iter()
+        .map(|row| row.id)
+        .collect();
+    // The one that has been waiting longest is the one the operator should see first.
+    assert_eq!(ids, vec!["aaaaaa".to_string(), "bbbbbb".to_string()]);
+}
+
+#[test]
+fn deciding_moves_a_request_out_of_the_open_set() {
+    let (_dir, path) = fresh_state("approvals-decide");
+    let mut state = State::open(&path, false);
+    state.add_approval(ask("aaaaaa", &["bash"], "c1", 100.0));
+    let row = state
+        .decide_approval("aaaaaa", Status::Approved, "operator", 150.0)
+        .expect("found");
+    assert_eq!(row.status, Status::Approved);
+    assert_eq!(row.by, "operator");
+    assert_eq!(row.decided, 150.0);
+    assert!(state.open_approvals().is_empty());
+    assert_eq!(state.approved_approvals().len(), 1);
+    // Settled once: it cannot be decided again.
+    assert!(
+        state
+            .decide_approval("aaaaaa", Status::Denied, "operator", 160.0)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_prefix_decides_when_it_is_unambiguous() {
+    let (_dir, path) = fresh_state("approvals-prefix");
+    let mut state = State::open(&path, false);
+    state.add_approval(ask("4f2a1b", &["bash"], "c1", 100.0));
+    state.add_approval(ask("9c0d11", &["edit"], "c2", 110.0));
+    assert!(
+        state
+            .decide_approval("9c", Status::Denied, "operator", 120.0)
+            .is_some()
+    );
+    assert!(
+        state
+            .decide_approval("nonsense", Status::Approved, "operator", 120.0)
+            .is_none(),
+        "an id naming nothing open must not settle anything"
+    );
+}
+
+#[test]
+fn an_ambiguous_prefix_decides_nothing() {
+    // Half an id must never widen a tool list on a guess.
+    let (_dir, path) = fresh_state("approvals-ambiguous");
+    let mut state = State::open(&path, false);
+    state.add_approval(ask("4f2a1b", &["bash"], "c1", 100.0));
+    state.add_approval(ask("4f9999", &["edit"], "c2", 110.0));
+    assert!(
+        state
+            .decide_approval("4f", Status::Approved, "operator", 120.0)
+            .is_none()
+    );
+    assert_eq!(state.open_approvals().len(), 2, "both still waiting");
+}
+
+#[test]
+fn expiry_only_touches_open_requests() {
+    let (_dir, path) = fresh_state("approvals-expire");
+    let mut state = State::open(&path, false);
+    state.add_approval(ask("aaaaaa", &["bash"], "c1", 100.0));
+    state.add_approval(ask("bbbbbb", &["edit"], "c2", 100.0));
+    state.decide_approval("bbbbbb", Status::Approved, "operator", 120.0);
+    // `ask` sets a 600-second window from `asked`, so the deadline is 700.
+    let lapsed = state.expire_approvals(701.0);
+    assert_eq!(lapsed.len(), 1, "only the open one lapsed");
+    assert_eq!(lapsed[0].id, "aaaaaa");
+    assert_eq!(state.data.approvals[1].status, Status::Approved);
+    // And not twice: an expired request is not a recurring notification.
+    assert!(state.expire_approvals(900.0).is_empty());
+}
+
+#[test]
+fn a_run_grant_is_marked_and_cannot_run_again() {
+    let (_dir, path) = fresh_state("approvals-run");
+    let mut state = State::open(&path, false);
+    state.add_approval(ask("aaaaaa", &["bash"], "c1", 100.0));
+    state.decide_approval("aaaaaa", Status::Approved, "operator", 120.0);
+    state.mark_approval_run("aaaaaa", 121.0);
+    assert!(state.approved_approvals().is_empty(), "the grant is spent");
+    assert_eq!(state.data.approvals[0].status, Status::Ran);
+    state.mark_approval_run("aaaaaa", 130.0); // no-op, not a panic
+    assert_eq!(state.data.approvals[0].status, Status::Ran);
+}
+
+#[test]
+fn settled_requests_are_pruned_but_open_ones_are_never_dropped() {
+    let (_dir, path) = fresh_state("approvals-prune");
+    let mut state = State::open(&path, false);
+    // 200 settled rows and one open one, far the oldest.
+    for index in 0..200 {
+        let id = format!("{index:06x}");
+        let mut row = ask(&id, &["bash"], "c1", 100.0 + index as f64);
+        row.status = Status::Denied;
+        row.decided = 1_000.0 + index as f64;
+        state.add_approval(row);
+    }
+    state.add_approval(ask("eeeeee", &["bash"], "c9", 1.0));
+    assert_eq!(state.data.approvals.len(), 50, "capped");
+    assert_eq!(
+        state.open_approvals().len(),
+        1,
+        "the open one survived being oldest"
+    );
+    assert_eq!(state.open_approvals()[0].id, "eeeeee");
+}
+
+#[test]
+fn counting_open_requests_per_handle() {
+    let (_dir, path) = fresh_state("approvals-count");
+    let mut state = State::open(&path, false);
+    state.add_approval(ask("aaaaaa", &["bash"], "c1", 100.0));
+    state.add_approval(ask("bbbbbb", &["edit"], "c2", 110.0));
+    assert_eq!(state.open_from_handle("+15551234567"), 2);
+    assert_eq!(state.open_from_handle("+15559999999"), 0);
+    assert_eq!(
+        state.open_from_handle(""),
+        0,
+        "an empty handle matches nothing"
+    );
+    assert_eq!(state.open_for("c1"), 1);
+    assert_eq!(state.open_for("nope"), 0);
+}
+
+#[test]
+fn the_status_labels_are_stable_because_the_cli_prints_them() {
+    assert_eq!(Status::default(), Status::Open);
+    for (status, label) in [
+        (Status::Open, "open"),
+        (Status::Approved, "approved"),
+        (Status::Denied, "denied"),
+        (Status::Expired, "expired"),
+        (Status::Ran, "ran"),
+    ] {
+        assert_eq!(status.label(), label);
+    }
+}

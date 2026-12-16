@@ -3080,3 +3080,750 @@ mod groups {
         );
     }
 }
+
+// -- approvals: a turn asking the operator to widen its tools ----------------
+
+mod approvals {
+    use super::*;
+    use imessage_bridge::approval::Status;
+
+    /// A `trusted` contact capped at reading, and an operator who may grant `bash`. This is the shape
+    /// the feature exists for: a ceiling that is occasionally wrong, and a human who can say "just
+    /// this once".
+    const GRANT: &str =
+        r#""approvals": {"enabled": true, "grant": ["bash"], "expire_seconds": 600}"#;
+
+    fn tools_flag(argv: &[String]) -> Option<String> {
+        argv.iter()
+            .position(|a| a == "--tools")
+            .map(|index| argv[index + 1].clone())
+    }
+
+    fn capped(extra: &str) -> Value {
+        // The fixture's JSON is a string template rather than a merge here because the tests below
+        // read like config files, which is what an operator is writing.
+        let json = format!(
+            r#"{{ "agent": {{"tier_tools": {{"trusted": ["read", "search"]}}}}, {extra} }}"#
+        );
+        serde_json::from_str(&json).expect("the test config parses")
+    }
+
+    /// Ask for `bash` and get the request filed: the marker never reaches the correspondent.
+    fn asked(h: &mut Harness) -> String {
+        h.agent.set_reply(
+            "I can read the code but not build it.\nASK bash | run cargo test to see what fails",
+        );
+        h.inbound("can you run the tests?");
+        h.poll();
+        let open = h.bridge.state.open_approvals();
+        assert_eq!(open.len(), 1, "one request should be open");
+        open[0].id.clone()
+    }
+
+    #[test]
+    fn a_failed_turn_asks_for_nothing() {
+        // A turn that came back non-zero has not decided it needs a capability; its output is a
+        // traceback or half a sentence that happens to contain the word. And the ask handling sits
+        // after the failure return, which is what this pins.
+        let mut h = Harness::new(capped(GRANT));
+        let agent = Arc::new(FakeHarness::failing(1, "boom"));
+        agent.set_reply("ASK bash | carry on anyway");
+        h.agent = agent;
+        h.rebuild(Options {
+            dry_run: false,
+            use_agent: true,
+            fake_reply: String::new(),
+        });
+        h.inbound("build it");
+        h.poll();
+        assert!(
+            h.bridge.state.open_approvals().is_empty(),
+            "a failed turn filed a request"
+        );
+        assert!(!h.kinds().contains(&"ask_filed".to_string()));
+        // The marker still must not reach anybody, and what they do get is the failure line — proof
+        // this went down the failed-turn path and not simply the no-ask path.
+        assert!(
+            h.sent().iter().all(|(_, text)| !text.contains("ASK")),
+            "{:?}",
+            h.sent()
+        );
+        assert!(
+            h.sent().iter().any(|(_, text)| text.contains("broke")),
+            "no failure line was sent: {:?}",
+            h.sent()
+        );
+    }
+
+    #[test]
+    fn an_answer_that_is_only_an_ask_still_says_something_to_the_requester() {
+        // A model that emits nothing but the marker would otherwise leave the correspondent staring at
+        // a read receipt while the operator decides. `asking_text` is the sentence for that moment.
+        let mut h = Harness::new(json!({
+            "approvals": {
+                "enabled": true,
+                "grant": ["bash"],
+                "asking_text": "I need an OK from the operator for that. I will carry on if they say yes."
+            },
+            "agent": {"tier_tools": {"trusted": ["read", "search"]}}
+        }));
+        h.agent.set_reply("ASK bash | run the build");
+        h.inbound("rebuild the site");
+        h.poll();
+        assert!(
+            h.sent()
+                .iter()
+                .any(|(chat, text)| chat == FRIEND_CHAT && text.contains("need an OK")),
+            "the requester got nothing: {:?}",
+            h.sent()
+        );
+        assert_eq!(h.bridge.state.open_approvals().len(), 1);
+    }
+
+    #[test]
+    fn an_ask_line_files_a_request_and_never_reaches_the_correspondent() {
+        let mut h = Harness::new(capped(GRANT));
+        h.agent.set_reply(
+            "I can read the code but not build it.\nASK bash | run cargo test to see what fails",
+        );
+        h.inbound("can you run the tests?");
+        assert_eq!(h.poll(), 1);
+        let sent = h.sent();
+        assert_eq!(
+            sent.iter().filter(|(_, text)| text.contains("ASK")).count(),
+            0,
+            "the marker leaked into a reply: {sent:?}"
+        );
+        assert!(
+            sent.iter().any(|(chat, _)| chat == FRIEND_CHAT
+                && !chat.contains(&h.bridge.state.open_approvals()[0].chat.clone()))
+                || sent.iter().any(|(chat, _)| chat == FRIEND_CHAT),
+            "the answer went to the thread: {sent:?}"
+        );
+        let open = h.bridge.state.open_approvals();
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].tools, vec!["bash".to_string()]);
+        assert_eq!(open[0].contact, "Friend");
+        assert!(h.kinds().contains(&"ask_filed".to_string()));
+    }
+
+    #[test]
+    fn the_request_is_asked_of_the_operator_in_their_own_thread() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        let asked_of = h
+            .sent()
+            .into_iter()
+            .find(|(chat, _)| chat == OPERATOR_CHAT)
+            .expect("the operator was asked")
+            .1;
+        assert!(asked_of.contains(&id), "{asked_of}");
+        assert!(asked_of.contains("bash"), "{asked_of}");
+        assert!(asked_of.contains("Friend"), "{asked_of}");
+        assert!(asked_of.contains(&format!("ok {id}")), "{asked_of}");
+    }
+
+    #[test]
+    fn approving_by_text_runs_one_wider_turn_in_the_asking_thread() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.agent.set_reply("Tests pass. 41 green.");
+        h.operator_inbound(&format!("ok {id}"));
+        assert_eq!(
+            h.poll(),
+            2,
+            "the confirmation to the operator, then the answer to Friend"
+        );
+        let turn = h
+            .agent
+            .turn_calls()
+            .last()
+            .expect("the widened turn ran")
+            .clone();
+        let tools = tools_flag(&turn).expect("--tools is passed");
+        assert!(tools.contains("bash"), "{tools} should include the grant");
+        assert!(
+            tools.contains("read") && tools.contains("search"),
+            "{tools} should keep what the tier already had"
+        );
+        let prompt = turn.last().unwrap().clone();
+        assert!(prompt.contains("Approved turn"), "{prompt}");
+        assert!(
+            h.sent()
+                .iter()
+                .any(|(chat, text)| chat == FRIEND_CHAT && text == "Tests pass. 41 green."),
+            "the widened answer goes to the thread that asked: {:?}",
+            h.sent()
+        );
+        assert!(h.kinds().contains(&"ask_approved".to_string()));
+        assert!(h.kinds().contains(&"ask_granted".to_string()));
+    }
+
+    #[test]
+    fn the_widening_lasts_one_turn_and_no_longer() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.agent.set_reply("done");
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        let widened = tools_flag(h.agent.turn_calls().last().unwrap()).unwrap();
+        assert!(widened.contains("bash"));
+        // The next ordinary message is back under the tier.
+        h.agent.set_reply("just an answer");
+        h.inbound("and how are you?");
+        h.poll();
+        let next = tools_flag(h.agent.turn_calls().last().unwrap()).unwrap();
+        assert_eq!(
+            next, "read,search",
+            "a grant that outlives its turn is a tier change by text"
+        );
+    }
+
+    #[test]
+    fn denying_tells_the_requester_and_runs_nothing() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        let before = h.agent.call_count();
+        h.operator_inbound(&format!("no {id}"));
+        h.poll();
+        assert_eq!(
+            h.agent.call_count(),
+            before,
+            "a refusal must not cost a model call"
+        );
+        assert!(
+            h.sent()
+                .iter()
+                .any(|(chat, text)| chat == FRIEND_CHAT && text.contains("said no")),
+            "the requester was not told: {:?}",
+            h.sent()
+        );
+        assert_eq!(h.bridge.state.open_approvals().len(), 0);
+        assert!(h.kinds().contains(&"ask_denied".to_string()));
+    }
+
+    #[test]
+    fn an_unanswered_request_lapses_and_says_so() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        // Wind the deadline back rather than sleeping on it.
+        {
+            let row = h
+                .bridge
+                .state
+                .data
+                .approvals
+                .iter_mut()
+                .find(|row| row.id == id)
+                .expect("the request");
+            row.expires = imessage_bridge::paths::now() - 1.0;
+        }
+        let before = h.agent.call_count();
+        h.poll();
+        assert_eq!(h.agent.call_count(), before, "nothing ran");
+        assert_eq!(h.bridge.state.open_approvals().len(), 0);
+        assert!(
+            h.sent()
+                .iter()
+                .any(|(chat, text)| chat == FRIEND_CHAT && text.contains("in time")),
+            "the requester was left waiting: {:?}",
+            h.sent()
+        );
+        assert!(h.kinds().contains(&"ask_expired".to_string()));
+    }
+
+    #[test]
+    fn nobody_but_the_operator_can_answer_and_only_in_their_own_thread() {
+        // The same words in the requesting thread, from a non-operator: a correspondent cannot
+        // approve their own ask, whatever the id in their screenshot looks like.
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.operator_inbound("let us see");
+        let before = h.sent().len();
+        h.inbound(&format!("ok {id}"));
+        h.poll();
+        assert_eq!(
+            h.bridge.state.open_approvals().len(),
+            1,
+            "Friend approved their own request"
+        );
+        assert!(h.sent().len() > before, "the message was still answered");
+
+        // And in a group, even the operator's `ok` is a message, not a decision.
+        let mut g = Harness::new(capped(GRANT));
+        let gid = {
+            g.f.config.groups = vec![imessage_bridge::config::Group {
+                name: "Standup".into(),
+                chat_guids: vec![GROUP_CHAT.into()],
+                enabled: true,
+                address: vec!["bridge".into()],
+                note: String::new(),
+            }];
+            g.rebuild(Options::default());
+            g.agent.set_reply("need permission\nASK bash | build it");
+            g.inbound_as(
+                GROUP_CHAT,
+                FRIEND,
+                "bridge, run the tests",
+                MessageOptions::default(),
+            );
+            g.poll();
+            let open = g.bridge.state.open_approvals();
+            open.last().expect("a request from the group").id.clone()
+        };
+        g.agent.set_reply("noted");
+        g.inbound_as(
+            GROUP_CHAT,
+            OPERATOR,
+            &format!("ok {gid}"),
+            MessageOptions::default(),
+        );
+        g.poll();
+        assert_eq!(
+            g.bridge.state.open_approvals().len(),
+            1,
+            "a decision in a group thread is not a decision"
+        );
+    }
+
+    #[test]
+    fn a_bare_ok_with_nothing_waiting_is_a_normal_message() {
+        let mut h = Harness::new(capped(GRANT));
+        h.agent.set_reply("fine");
+        h.operator_inbound("ok");
+        assert_eq!(h.poll(), 1);
+        assert_eq!(h.agent.call_count(), 1, "the model should have answered it");
+        assert!(h.prompts().join("\n").contains("ok"));
+    }
+
+    #[test]
+    fn a_bare_ok_approves_when_exactly_one_request_is_waiting() {
+        let mut h = Harness::new(capped(GRANT));
+        asked(&mut h);
+        h.agent.set_reply("done");
+        h.operator_inbound("ok");
+        h.poll();
+        assert!(h.kinds().contains(&"ask_approved".to_string()));
+        assert!(h.kinds().contains(&"ask_granted".to_string()));
+    }
+
+    #[test]
+    fn an_answered_id_says_what_happened_instead_of_silence() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.operator_inbound(&format!("no {id}"));
+        h.poll();
+        let before = h.agent.call_count();
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        assert_eq!(
+            h.agent.call_count(),
+            before,
+            "`ok <answered id>` is bookkeeping, not a question for the model"
+        );
+        let last = h.sent().last().expect("a reply").1.clone();
+        assert!(
+            last.contains("answered") || last.contains("lapsed"),
+            "{last}"
+        );
+    }
+
+    #[test]
+    fn text_asks_the_operator_are_listed_on_request() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.operator_inbound("approvals");
+        h.poll();
+        let sent = h.sent();
+        let listing = sent
+            .iter()
+            .rev()
+            .find(|(chat, _)| chat == OPERATOR_CHAT)
+            .expect("a listing")
+            .1
+            .clone();
+        assert!(listing.contains(&id), "{listing}");
+        assert!(listing.contains("bash"), "{listing}");
+    }
+
+    #[test]
+    fn with_the_feature_off_an_ask_is_stripped_and_ignored() {
+        let mut h = Harness::new(capped(r#""approvals": {"enabled": false}"#));
+        h.agent.set_reply("I cannot.\nASK bash | build it");
+        h.inbound("run the tests");
+        assert_eq!(h.poll(), 1);
+        assert!(h.bridge.state.open_approvals().is_empty());
+        assert!(
+            !h.sent().iter().any(|(_, text)| text.contains("ASK")),
+            "the marker leaked: {:?}",
+            h.sent()
+        );
+        assert!(h.kinds().contains(&"ask_ignored".to_string()));
+        // Nobody else was texted about it either.
+        assert!(!h.sent().iter().any(|(chat, _)| chat == OPERATOR_CHAT));
+    }
+
+    #[test]
+    fn a_tool_outside_the_grant_list_is_never_asked_of_the_operator() {
+        let mut h = Harness::new(capped(GRANT));
+        h.agent
+            .set_reply("hmm\nASK write | rewrite the config file");
+        h.inbound("change my settings");
+        h.poll();
+        assert!(h.bridge.state.open_approvals().is_empty());
+        assert!(h.kinds().contains(&"ask_refused".to_string()));
+        assert!(
+            !h.sent().iter().any(|(chat, _)| chat == OPERATOR_CHAT),
+            "the operator was pinged for something the config already refuses"
+        );
+    }
+
+    #[test]
+    fn asking_for_a_tool_the_tier_already_has_is_not_a_request() {
+        let mut h = Harness::new(capped(GRANT));
+        h.agent.set_reply("sure\nASK read | read the file");
+        h.inbound("read me the config");
+        h.poll();
+        assert!(h.bridge.state.open_approvals().is_empty());
+        assert!(h.kinds().contains(&"ask_refused".to_string()));
+    }
+
+    #[test]
+    fn a_widened_group_turn_works_in_the_groups_directory() {
+        // Same rule as every other group turn: the room owns the workspace and the session, whoever
+        // is speaking. An approval must not launder a group's work into a person's private directory.
+        use imessage_bridge::config::Group;
+        let mut h = Harness::new(capped(GRANT));
+        h.f.config.groups = vec![Group {
+            name: "Standup".into(),
+            chat_guids: vec![GROUP_CHAT.into()],
+            enabled: true,
+            address: vec!["bridge".into()],
+            note: String::new(),
+        }];
+        h.rebuild(Options::default());
+        h.agent.set_reply("need permission\nASK bash | build it");
+        h.inbound_as(
+            GROUP_CHAT,
+            FRIEND,
+            "bridge, run the tests",
+            MessageOptions::default(),
+        );
+        h.poll();
+        let row = h.bridge.state.open_approvals().remove(0);
+        assert_eq!(
+            row.group, "Standup",
+            "the request lost which room it came from"
+        );
+        assert!(
+            h.sent()
+                .iter()
+                .any(|(chat, text)| chat == OPERATOR_CHAT && text.contains("Standup")),
+            "the operator was not told it was a group: {:?}",
+            h.sent()
+        );
+        h.agent.set_reply("tests green");
+        h.operator_inbound(&format!("ok {}", row.id));
+        h.poll();
+        let prompt = h.prompts().last().cloned().unwrap_or_default();
+        let line = prompt
+            .lines()
+            .find(|line| line.starts_with("working directory: "))
+            .expect("the prompt names the working directory");
+        assert!(
+            line.contains("group-"),
+            "{line} is not the group's workspace"
+        );
+    }
+
+    #[test]
+    fn a_disabled_feature_answers_no_command_at_all() {
+        // With approvals off there is nothing to approve, so `ok 4f2a1b` in the operator's thread is an
+        // ordinary message and the model gets it. A bridge that replies "no request with that id" to a
+        // feature nobody switched on is a bridge full of mysteries.
+        let mut h = Harness::new(capped(r#""approvals": {"enabled": false}"#));
+        h.agent.set_reply("sure");
+        h.operator_inbound("ok 4f2a1b");
+        assert_eq!(h.poll(), 1);
+        assert_eq!(h.agent.call_count(), 1, "the message went to the model");
+        assert!(!h.kinds().iter().any(|kind| kind.starts_with("ask_")));
+    }
+
+    #[test]
+    fn an_approved_turn_waits_for_the_threads_minimum_gap() {
+        let mut h = Harness::new(json!({
+            "approvals": {"enabled": true, "grant": ["bash"], "expire_seconds": 600},
+            "agent": {"tier_tools": {"trusted": ["read", "search"]}},
+            "limits": {"min_seconds_between_turns": 3600}
+        }));
+        let id = asked(&mut h);
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        assert!(
+            !h.kinds().contains(&"ask_granted".to_string()),
+            "it ran inside the spacing rule: {:?}",
+            h.kinds()
+        );
+        assert!(h.kinds().contains(&"approved_held".to_string()));
+        // Still approved and still coming: the yes is not thrown away by bad timing.
+        let row = h
+            .bridge
+            .state
+            .data
+            .approvals
+            .iter()
+            .find(|row| row.id == id)
+            .expect("recorded");
+        assert_eq!(row.status, Status::Approved);
+    }
+
+    #[test]
+    fn the_same_ask_twice_is_one_request_not_two_notifications() {
+        let mut h = Harness::new(capped(GRANT));
+        asked(&mut h);
+        let notices = h
+            .sent()
+            .iter()
+            .filter(|(chat, _)| chat == OPERATOR_CHAT)
+            .count();
+        h.agent
+            .set_reply("still need it\nASK bash | run cargo test to see what fails");
+        h.inbound("seriously, run them");
+        h.poll();
+        assert_eq!(h.bridge.state.open_approvals().len(), 1);
+        let after = h
+            .sent()
+            .iter()
+            .filter(|(chat, _)| chat == OPERATOR_CHAT)
+            .count();
+        assert_eq!(after, notices, "the operator was pinged twice for one ask");
+        assert!(h.kinds().contains(&"ask_merged".to_string()));
+    }
+
+    #[test]
+    fn the_open_queue_is_capped_so_a_model_cannot_fill_the_phone() {
+        let mut h = Harness::new(capped(
+            r#""approvals": {"enabled": true, "grant": ["bash", "write", "edit", "web-fetch", "search"], "expire_seconds": 600}"#,
+        ));
+        for name in ["bash", "write", "edit", "web-fetch"] {
+            h.agent
+                .set_reply(&format!("working\nASK {name} | because {name}"));
+            h.inbound(&format!("do the {name} thing"));
+            h.poll();
+        }
+        // Friend is capped at two open asks by approval_max_open_per_contact.
+        assert!(
+            h.bridge.state.open_approvals().len() <= 2,
+            "{:?}",
+            h.bridge.state.open_approvals()
+        );
+        assert!(h.kinds().contains(&"ask_full".to_string()));
+    }
+
+    #[test]
+    fn tightening_the_config_between_the_ask_and_the_yes_refuses_the_turn() {
+        // The operator read "bash" on their phone. If the config no longer allows bash to be granted —
+        // grant list emptied, or the tier already moved — running the widened turn would execute a set
+        // of tools nobody re-approved. Refusing is the only safe reading.
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.f.config.approval_grant_ceiling = vec![];
+        h.rebuild(Options::default());
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        assert!(h.kinds().contains(&"ask_approved".to_string()));
+        assert!(
+            !h.kinds().contains(&"ask_granted".to_string()),
+            "it ran under a ceiling the operator never saw"
+        );
+        assert!(h.kinds().contains(&"ask_stale".to_string()));
+        // And it did not happen silently: the row is settled as denied with the reason recorded.
+        let row = h
+            .bridge
+            .state
+            .data
+            .approvals
+            .iter()
+            .find(|row| row.id == id)
+            .expect("recorded");
+        assert_eq!(row.status, Status::Denied);
+        assert_eq!(row.by, "config changed");
+    }
+
+    #[test]
+    fn a_request_whose_asker_left_the_allowlist_is_dropped_not_run() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        // The operator says yes, and in the same moment Friend is off the allowlist.
+        h.f.config
+            .contacts
+            .retain(|contact| !contact.handles.iter().any(|handle| handle == FRIEND));
+        h.rebuild(Options::default());
+        assert_eq!(h.bridge.state.open_approvals().len(), 1, "state survived");
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        assert!(h.kinds().contains(&"ask_dropped".to_string()));
+        assert!(
+            !h.kinds().contains(&"ask_granted".to_string()),
+            "a grant is not a way back into a conversation"
+        );
+        // Settled, not left Approved: an unsettled row is re-examined on every tick, so the log would
+        // fill with the same refusal and the queue would never drain.
+        let row = h
+            .bridge
+            .state
+            .data
+            .approvals
+            .iter()
+            .find(|row| row.id == id)
+            .expect("recorded");
+        assert_eq!(row.status, Status::Denied, "{:?}", row.status);
+        assert_eq!(row.by, "contact removed");
+        let kinds_before = h.kinds().len();
+        h.poll();
+        h.poll();
+        assert_eq!(
+            h.kinds()
+                .iter()
+                .filter(|kind| kind.as_str() == "ask_dropped")
+                .count(),
+            1,
+            "the same refusal logged again: {} new lines",
+            h.kinds().len() - kinds_before
+        );
+    }
+
+    #[test]
+    fn a_paused_thread_holds_the_approved_turn_until_it_lifts() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        h.bridge.state.pause(FRIEND_CHAT, 60.0, "test");
+        h.agent.set_reply("done");
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        assert!(h.kinds().contains(&"ask_approved".to_string()));
+        assert!(
+            !h.kinds().contains(&"ask_granted".to_string()),
+            "it ran in a paused thread"
+        );
+        let row = h
+            .bridge
+            .state
+            .data
+            .approvals
+            .iter()
+            .find(|row| row.id == id)
+            .expect("still recorded");
+        assert_eq!(row.status, Status::Approved, "the yes was not lost");
+    }
+
+    #[test]
+    fn an_ask_survives_a_restart_because_it_lives_in_state() {
+        let mut h = Harness::new(capped(GRANT));
+        let id = asked(&mut h);
+        // `rebuild` closes and re-opens `state.json` from disk, which is what a restart does.
+        h.rebuild(Options::default());
+        let open = h.bridge.state.open_approvals();
+        assert_eq!(open.len(), 1, "the request did not survive the state file");
+        assert_eq!(open[0].id, id);
+        assert_eq!(open[0].tools, vec!["bash".to_string()]);
+        assert_eq!(open[0].contact, "Friend");
+        assert!(open[0].notified_at > 0.0, "it must not notify twice");
+        // And the operator's `ok`, arriving after the restart, still works.
+        h.agent.set_reply("done after restart");
+        h.operator_inbound(&format!("ok {id}"));
+        h.poll();
+        assert!(h.kinds().contains(&"ask_granted".to_string()));
+    }
+
+    #[test]
+    fn a_notification_that_cannot_be_sent_does_not_refill_the_retry_queue() {
+        // Delivery is broken here (no AppleScript), so every attempt fails and is queued. Without a
+        // back-off this pushes a fresh retry item on every tick — every two seconds — and the retry
+        // queue is capped, so the notification would evict the real replies waiting in it.
+        let mut h = Harness::new(capped(GRANT));
+        h.delivery.fail_sends();
+        let id = asked(&mut h);
+        let after_first = h.bridge.state.data.retry.len();
+        for _ in 0..20 {
+            h.poll();
+        }
+        assert_eq!(
+            h.bridge.state.data.retry.len(),
+            after_first,
+            "the notification re-queued {n} times for {id}",
+            n = h.bridge.state.data.retry.len() - after_first
+        );
+        assert_eq!(
+            h.bridge.state.open_approvals()[0].notified_at,
+            0.0,
+            "it must not be marked sent when delivery failed"
+        );
+    }
+
+    #[test]
+    fn a_second_notification_is_not_sent_when_the_first_one_was() {
+        let mut h = Harness::new(capped(GRANT));
+        asked(&mut h);
+        let notices = h
+            .sent()
+            .iter()
+            .filter(|(chat, _)| chat == OPERATOR_CHAT)
+            .count();
+        assert_eq!(notices, 1);
+        // Several more ticks must not nag.
+        for _ in 0..3 {
+            h.poll();
+        }
+        assert_eq!(
+            h.sent()
+                .iter()
+                .filter(|(chat, _)| chat == OPERATOR_CHAT)
+                .count(),
+            notices
+        );
+    }
+
+    #[test]
+    fn the_operator_thread_being_over_budget_holds_the_request() {
+        // The reply budget for the *operator's* thread is already spent, so the notification cannot go
+        // this tick. The request stays open and un-notified and the next tick tries again — an ask
+        // marked "sent" that nobody received is an ask that dies in silence.
+        let mut h = Harness::new(json!({
+            "approvals": {"enabled": true, "grant": ["bash"], "expire_seconds": 600},
+            "agent": {"tier_tools": {"trusted": ["read", "search"]}}
+        }));
+        let now = imessage_bridge::paths::now();
+        h.bridge.state.data.reply_times.insert(
+            OPERATOR_CHAT.into(),
+            serde_json::json!([now, now - 1.0, now - 2.0]),
+        );
+        h.f.config.max_replies_per_hour = 3;
+        h.rebuild(Options::default());
+        h.agent.set_reply("ok\nASK bash | build it");
+        h.inbound("build it");
+        h.poll();
+        // The operator's thread has no room left, so the notification could not go.
+        let open = h.bridge.state.open_approvals();
+        assert_eq!(open.len(), 1);
+        assert_eq!(
+            open[0].notified_at, 0.0,
+            "the request was marked notified without being sent"
+        );
+        assert!(
+            h.kinds().contains(&"ask_held".to_string()),
+            "{:?}",
+            h.kinds()
+        );
+        // And a later tick, once the budget has room, tells them after all.
+        h.bridge.state.data.reply_times.remove(OPERATOR_CHAT);
+        h.rebuild(Options::default());
+        h.poll();
+        assert!(h.bridge.state.open_approvals()[0].notified_at > 0.0);
+        assert!(
+            h.sent()
+                .iter()
+                .any(|(chat, text)| chat == OPERATOR_CHAT && text.contains("asks for bash"))
+        );
+    }
+}

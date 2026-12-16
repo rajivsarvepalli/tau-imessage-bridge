@@ -80,6 +80,13 @@
     "typing_interval_seconds": 2.5
   },
 
+  "approvals": {
+    "enabled": false,
+    "grant": ["bash"],
+    "expire_seconds": 1800,
+    "max_open": 5,
+    "max_per_contact": 2
+  },
   "task": {
     "concurrency": 2,
     "max_scheduled": 25,

@@ -1553,7 +1553,145 @@ fn the_shipped_rules_name_the_scheduling_commands() {
         "the reminder does not exist",
         "You answer when you are addressed",
         "worse there than in a private thread",
+        "Your tool list is capped by the tier",
+        "describe an outcome you did not produce",
     ] {
         assert!(text.contains(needle), "{needle} left the rules file");
     }
+}
+
+// -- the ASK contract in the prompt ----------------------------------------
+
+/// A `trusted` contact capped at reading, with an operator willing to grant `bash`, one contact
+/// already holding it, and one disabled. Every "is the ask hint shown?" case needs a different one.
+fn capped_fixture(extra: serde_json::Value) -> Fixture {
+    let mut base = json!({
+        "approvals": {"enabled": true, "grant": ["bash"]},
+        "agent": {"tier_tools": {"trusted": ["read", "search"]}},
+        "contacts": [
+            {"name": "Me", "handles": [support::OPERATOR], "tier": "operator"},
+            {"name": "Friend", "handles": [support::FRIEND], "tier": "trusted"},
+            {"name": "Open", "handles": ["+15550008888"], "tier": "trusted", "tools": ["bash"]}
+        ]
+    });
+    if let (Some(base), Some(extra)) = (base.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    fixture(base)
+}
+
+#[test]
+fn a_capped_tier_is_told_it_can_ask_and_what_for() {
+    let f = capped_fixture(json!({}));
+    let contact = f.config.contact_for(support::FRIEND, "").expect("Friend");
+    let turn = turn_as(contact, "can you run the tests?");
+    let prompt = imessage_bridge::agent::build_prompt(&f.config, &turn);
+    assert!(
+        prompt.contains("ASK bash | <one line"),
+        "the prompt must show the form the parser accepts:\n{prompt}"
+    );
+    assert!(prompt.contains("capped at read, search"), "{prompt}");
+    assert!(prompt.contains("Askable: bash"), "{prompt}");
+    // And the honest framing: asking is not doing.
+    assert!(
+        prompt.contains("never tell the correspondent something ran when you only asked"),
+        "{prompt}"
+    );
+}
+
+#[test]
+fn the_form_shown_in_the_prompt_is_the_form_the_parser_reads() {
+    // The prompt and the parser are written in different files and have to agree exactly, or the
+    // contract is a sentence the harness follows into a log line saying `ask_malformed`.
+    let f = capped_fixture(json!({}));
+    let contact = f.config.contact_for(support::FRIEND, "").expect("Friend");
+    let prompt = imessage_bridge::agent::build_prompt(
+        &f.config,
+        &turn_as(contact, "can you run the tests?"),
+    );
+    let shown = prompt
+        .lines()
+        .find(|line| line.trim().starts_with("ASK "))
+        .expect("the prompt shows an example line")
+        .trim()
+        .to_string();
+    let (_, ask, dropped) = imessage_bridge::approval::split_asks(&format!("answer\n{shown}"));
+    assert!(
+        ask.is_some(),
+        "{shown} is the form the prompt teaches and it does not parse (dropped {dropped})"
+    );
+}
+
+#[test]
+fn a_tier_that_can_ask_for_nothing_is_not_told_it_can_ask() {
+    // The operator tier has no ceiling, so an approval could not add anything — and a prompt that
+    // offers a door to a wall produces answers that promise to ask and requests that are refused.
+    let f = capped_fixture(json!({}));
+    let operator = f.config.contact_for(support::OPERATOR, "").expect("Me");
+    let prompt = imessage_bridge::agent::build_prompt(&f.config, &turn_as(operator, "status?"));
+    assert!(!prompt.contains("ASK "), "{prompt}");
+
+    // A contact whose own tools already include the grantable tool is the same case.
+    let open = f.config.contact_for("+15550008888", "").expect("Open");
+    let prompt = imessage_bridge::agent::build_prompt(&f.config, &turn_as(open, "build it"));
+    assert!(!prompt.contains("ASK "), "{prompt}");
+}
+
+#[test]
+fn the_ask_contract_is_absent_when_approvals_are_off() {
+    let f = fixture(json!({}));
+    let contact = f.config.contact_for(support::FRIEND, "").expect("Friend");
+    let turn = turn_as(contact, "can you run the tests?");
+    let prompt = imessage_bridge::agent::build_prompt(&f.config, &turn);
+    assert!(
+        !prompt.contains("ASK bash") && !prompt.contains("Askable:"),
+        "the feature is off but the prompt offers it:\n{prompt}"
+    );
+}
+
+#[test]
+fn the_approved_turn_says_what_was_granted_and_for_how_long() {
+    use imessage_bridge::approval::Approval;
+    let f = capped_fixture(json!({}));
+    let contact = f.config.contact_for(support::FRIEND, "").expect("Friend");
+    let row = Approval::new(
+        support::FRIEND_CHAT,
+        support::FRIEND,
+        "Friend",
+        "",
+        &["bash".to_string()],
+        "run the test suite",
+        "can you rebuild the site?",
+        imessage_bridge::paths::now() - 60.0,
+        600.0,
+    );
+    let prompt = imessage_bridge::agent::build_approval_prompt(
+        &f.config,
+        contact,
+        &row,
+        &["bash".to_string(), "read".to_string(), "search".to_string()],
+    );
+    assert!(prompt.contains("Approved turn"), "{prompt}");
+    assert!(prompt.contains("operator approved"), "{prompt}");
+    assert!(prompt.contains("bash"), "{prompt}");
+    assert!(prompt.contains("run the test suite"), "{prompt}");
+    assert!(
+        prompt.contains("for this answer only"),
+        "the grant has to be described as one turn: {prompt}"
+    );
+    // It is a turn like any other, so the brevity contract is still there.
+    assert!(prompt.contains("Reply now"), "{prompt}");
+}
+
+#[test]
+fn the_ask_hint_names_only_tools_above_the_ceiling() {
+    // `read` is already allowed, so listing it as askable teaches the model to file pointless asks.
+    let f = capped_fixture(json!({"approvals": {"enabled": true, "grant": ["bash", "read"]}}));
+    let contact = f.config.contact_for(support::FRIEND, "").expect("Friend");
+    let hint = imessage_bridge::agent::ask_hint(&f.config, contact).expect("a hint");
+    assert!(hint.contains("Askable: bash"), "{hint}");
+    assert!(!hint.contains("Askable: read"), "{hint}");
+    assert!(!hint.contains("bash, read"), "{hint}");
 }
