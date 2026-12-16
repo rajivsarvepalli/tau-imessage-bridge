@@ -1198,8 +1198,9 @@ fn it_beats_even_while_disarmed() {
 #[test]
 fn it_does_not_fire_twice_in_one_interval() {
     let mut h = Harness::new(json!({}));
-    h.bridge.force_heartbeat();
-    h.bridge.heartbeat(imessage_bridge::paths::now());
+    // Any tick does it — including one where chat.db is unreadable, which is why this is not hung
+    // off the heartbeat.
+    h.bridge.tick(&mut HashMap::new(), false).expect("poll");
     let first = h.kinds().iter().filter(|k| *k == "heartbeat").count();
     h.bridge.heartbeat(imessage_bridge::paths::now());
     assert_eq!(
@@ -2175,4 +2176,48 @@ fn switching_compress_off_asks_the_harness_nothing() {
             .is_some_and(|prompt| prompt.starts_with("Cut this iMessage answer"))),
         "off means off, not off-but-asked"
     );
+}
+
+// -- log housekeeping -----------------------------------------------------
+
+#[test]
+fn the_daemon_keeps_its_own_log_down() {
+    // Nobody is going to run a cleanup command on a background job's log, so the beat that proves
+    // the daemon is alive is also the beat that bounds what it writes.
+    let mut h = Harness::new(json!({"logging": {"max_mb": 0, "keep_days": 0, "keep_files": 1}}));
+    h.bridge.config.log_max_bytes = 512;
+    h.bridge.config.log_keep_days = 7;
+    h.bridge.config.log_keep_files = 1;
+    let dir = Path::new(&h.f.config.log_dir);
+    std::fs::create_dir_all(dir).expect("the log dir");
+    let old = {
+        let when = chrono::Local::now() - chrono::Duration::try_days(30).expect("30 days");
+        let name = format!("bridge-{}.jsonl", when.format("%Y-%m-%dT%H-%M-%S"));
+        std::fs::write(dir.join(&name), "stale\n").expect("write the old rolled log");
+        name
+    };
+    std::fs::write(dir.join("bridge.jsonl"), "x".repeat(4_000)).expect("write an over-cap log");
+
+    // Any tick does it — including one where chat.db is unreadable, which is why this is not hung
+    // off the heartbeat.
+    h.bridge.tick(&mut HashMap::new(), false).expect("poll");
+
+    assert!(
+        !dir.join(&old).exists(),
+        "a 30-day-old rolled log survived a 7-day cap"
+    );
+    let files = imessage_bridge::logging::files(&h.f.config.log_dir);
+    assert!(
+        files
+            .iter()
+            .any(|p| p.file_name().map(|n| n != "bridge.jsonl").unwrap_or(false)),
+        "the over-cap active file was not rolled: {files:?}"
+    );
+    // At most one rolled copy, whatever the age.
+    let rolled: Vec<_> = files
+        .iter()
+        .filter(|p| p.file_name().map(|n| n != "bridge.jsonl").unwrap_or(false))
+        .collect();
+    assert_eq!(rolled.len(), 1, "{rolled:?}");
+    assert!(h.kinds().contains(&"log_maintained".to_string()));
 }

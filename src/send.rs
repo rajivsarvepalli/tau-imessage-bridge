@@ -151,7 +151,7 @@ impl Messenger {
 
     // -- text --------------------------------------------------------------
 
-    /// The exact argument vector [`send_text`] will run, factored out so the plumbing is testable
+    /// The exact argument vector [`Self::send_text`] will run, factored out so the plumbing is testable
     /// without a Messages.app in reach.
     pub fn send_text_argv(
         &self,

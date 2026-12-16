@@ -65,6 +65,7 @@ FRESH="$ROOT/target/release/bridge"
 WHERE=$("$FRESH" where | cat)
 LABEL=$(sed -n 's/^identifier:[[:space:]]*//p' <<< "$WHERE" | head -1)
 STATE=$(sed -n 's/^state:[[:space:]]*//p' <<< "$WHERE" | head -1)
+LOGS_DIR=$(sed -n 's/^logs:[[:space:]]*//p' <<< "$WHERE" | head -1)
 
 if [[ -z "$LABEL" || ! -x "$EXECUTABLE" ]]; then
   print ""
@@ -120,15 +121,44 @@ if (( RUN_TESTS )); then
   run "$ROOT/scripts/test.sh"
 fi
 
+# -- bring the job definition up to date -----------------------------------
+
+# The plist an older install wrote had no EnvironmentVariables, so every log line was mirrored to
+# stderr and launchd.err grew a second copy of bridge.jsonl forever. Patching the plist touches no
+# code: the bundle, its signature and therefore all three permission grants are untouched. An
+# environment change needs a reload rather than a kickstart, so this sets the flag below.
+PLIST_PATCHED=0
+if ! grep -q "IBRIDGE_LOG_STDERR" "$PLIST" 2>/dev/null; then
+  say "launchagent"
+  if (( DRY )); then
+    print "  would: set EnvironmentVariables/IBRIDGE_LOG_STDERR=0 in $PLIST and reload the job"
+  else
+    /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" \
+      -c "Add :EnvironmentVariables:IBRIDGE_LOG_STDERR string 0" "$PLIST" >/dev/null 2>&1
+    if plutil -lint "$PLIST" >/dev/null 2>&1; then
+      PLIST_PATCHED=1
+      print "set IBRIDGE_LOG_STDERR=0 in the plist (the daemon's log is bridge.jsonl; launchd.err is"
+      print "for crashes only now, and the old copy can be deleted: $LOGS_DIR/launchd.err)"
+    else
+      print -u2 "could not patch the plist; run scripts/install.sh to rewrite it"
+    fi
+  fi
+fi
+
 # -- restart ---------------------------------------------------------------
 
 say "restarting $LABEL"
 if (( ! DRY )); then
-  launchctl kickstart -k "gui/$(id -u)/$LABEL" || {
-    print "kickstart failed (the job may not be loaded yet); bootstrapping"
+  if (( PLIST_PATCHED )); then
     launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
     launchctl bootstrap "gui/$(id -u)" "$PLIST"
-  }
+  else
+    launchctl kickstart -k "gui/$(id -u)/$LABEL" || {
+      print "kickstart failed (the job may not be loaded yet); bootstrapping"
+      launchctl bootout "gui/$(id -u)/$LABEL" >/dev/null 2>&1 || true
+      launchctl bootstrap "gui/$(id -u)" "$PLIST"
+    }
+  fi
 fi
 
 # -- prove it came back ----------------------------------------------------
