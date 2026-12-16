@@ -159,12 +159,14 @@ fn a_recording_transport_answers_the_probe_checks() {
 fn a_guarded_environment_says_the_harness_could_not_be_run() {
     // `/bin/echo` stands in for a harness that *is* installed, so the check reaches the point of
     // running it — and `Subprocess`, the real runner, is refused while the guard is up.
+    if !imessage_bridge::exec::guarded() {
+        eprintln!("skipped: this asserts the guard refusing a real binary; run scripts/test.sh");
+        return;
+    }
     let f = fixture(json!({"agent": {"binary": "/bin/echo"}}));
     let check = doctor::check_binary(&f.config, &Subprocess);
     assert!(!check.ok);
-    if imessage_bridge::exec::guarded() {
-        assert!(check.detail.contains("test guard"), "{}", check.detail);
-    }
+    assert!(check.detail.contains("test guard"), "{}", check.detail);
 }
 
 #[test]
@@ -180,9 +182,16 @@ fn render_and_rollup() {
 }
 
 #[test]
-fn a_warn_only_check_does_not_fail_the_rollup() {
-    let checks = vec![Check::warn("a", false, "meh")];
-    assert!(doctor::all_passed(&checks));
+fn a_warn_only_check_does_not_fail_the_rollup_but_still_prints_its_advice() {
+    let check = Check::warn("a", false, "meh").with_fix("do the other thing");
+    let checks = vec![check.clone()];
+    assert!(doctor::all_passed(&checks), "a warning is not a failure");
+    let rendered = doctor::render(&checks);
+    assert!(rendered.contains("[warn]"), "{rendered}");
+    assert!(
+        rendered.contains("fix: do the other thing"),
+        "advice on a warning was unreachable: {rendered}"
+    );
 }
 
 #[test]
@@ -343,4 +352,61 @@ fn kinds_name_what_the_agent_can_open() {
 fn the_convertible_list_is_what_sips_can_read() {
     assert!(media::CONVERTIBLE.contains(&".heic"));
     assert!(media::READABLE.contains(&".pdf"));
+}
+
+#[test]
+fn doctor_prints_the_log_caps_so_nobody_surprises_themselves() {
+    let f = fixture(json!({"logging": {"level": "warn", "max_mb": 1, "keep_days": 3}}));
+    let check = doctor::check_logging(&f.config);
+    assert!(check.ok, "{}", check.detail);
+    assert!(check.detail.contains("level warn"), "{}", check.detail);
+    assert!(check.detail.contains("rolls at 1 MB"), "{}", check.detail);
+    assert!(check.detail.contains("keeps 3d"), "{}", check.detail);
+    assert!(check.detail.contains(&f.config.log_dir), "{}", check.detail);
+}
+
+#[test]
+fn a_huge_log_directory_is_a_warning_not_a_failure() {
+    // The default root is scratch space and the caps are small; a directory in the hundreds of
+    // megabytes means somebody pointed logging.dir at something permanent and forgot about it.
+    let f = fixture(json!({"logging": {"max_mb": 0, "keep_days": 0}}));
+    std::fs::create_dir_all(&f.config.log_dir).expect("the log dir");
+    std::fs::write(
+        std::path::Path::new(&f.config.log_dir).join(imessage_bridge::logging::ACTIVE_LOG),
+        vec![b'x'; 2 * 1024 * 1024],
+    )
+    .expect("write a big log");
+    let check = doctor::check_logging(&f.config);
+    assert!(check.ok, "inside the caps is fine: {}", check.detail);
+    // Inside the caps is not a warning: this is the default shape, a couple of megabytes in a
+    // directory the OS reclaims.
+    let inside = imessage_bridge::logging::disk_used(&f.config.log_dir);
+    assert!(inside >= 2 * 1024 * 1024, "{inside}");
+    assert!(
+        check.detail.contains("never rolls on size"),
+        "{}",
+        check.detail
+    );
+
+    let big = fixture(json!({}));
+    std::fs::create_dir_all(&big.config.log_dir).expect("dir");
+    std::fs::write(
+        std::path::Path::new(&big.config.log_dir).join(imessage_bridge::logging::ACTIVE_LOG),
+        vec![b'x'; 120 * 1024 * 1024],
+    )
+    .expect("write a very big log");
+    let check = doctor::check_logging(&big.config);
+    assert!(
+        !check.ok,
+        "120 MB is not fine whatever the caps say: {}",
+        check.detail
+    );
+    assert!(
+        check.passed(),
+        "but it is a warning: a big log breaks nobody's texts"
+    );
+    // A warning that carries advice has to actually print it.
+    let rendered = doctor::render(&[check]);
+    assert!(rendered.contains("[warn]"), "{rendered}");
+    assert!(rendered.contains("fix:"), "{rendered}");
 }

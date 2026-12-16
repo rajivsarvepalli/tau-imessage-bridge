@@ -268,6 +268,13 @@ fn the_generated_launchagent_plist_is_valid() {
             );
         }
     }
+    let env = &payload["EnvironmentVariables"];
+    assert_eq!(
+        env["IBRIDGE_LOG_STDERR"],
+        serde_json::Value::String("0".to_string()),
+        "every log line is mirrored to stderr unless this is 0, which is what filled launchd.err \
+         with a second copy of the JSONL"
+    );
     assert!(
         payload["ProgramArguments"][0]
             .as_str()
@@ -751,5 +758,33 @@ fn the_helper_does_not_mistake_a_read_receipt_for_the_newest_message() {
     assert!(
         helper.contains("func focus("),
         "Messages is brought forward before anything is pressed"
+    );
+}
+
+#[test]
+fn the_updater_repairs_a_plist_that_doubles_the_log() {
+    // An install from before the log fix has no EnvironmentVariables, so launchd.err is a second
+    // copy of bridge.jsonl forever. `update.sh` patches that in place — the plist only, never the
+    // bundle, because the bundle is what the permission grants belong to.
+    let script = read("scripts/update.sh");
+    assert!(
+        script.contains("IBRIDGE_LOG_STDERR"),
+        "the updater no longer mentions the doubled log at all"
+    );
+    assert!(
+        script.contains("PlistBuddy"),
+        "the fix must be applied to the existing plist, not only to a fresh install"
+    );
+    assert!(
+        script.contains("PLIST_PATCHED"),
+        "an environment change needs a reload, not a kickstart"
+    );
+    assert!(
+        script.contains("plutil -lint"),
+        "a plist that fails to lint must not be booted"
+    );
+    assert!(
+        !script.contains("codesign"),
+        "the updater must not re-sign anything: see the note at the top of the script"
     );
 }

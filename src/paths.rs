@@ -23,6 +23,15 @@ pub fn scratch_root() -> PathBuf {
     }
 }
 
+/// Where the logs live by default: under the same scratch root as the thread directories.
+///
+/// A log is a debugging aid, not a record — the watermarks that decide what counts as new are in
+/// `state.json`, and nothing answers a text from the log. Scratch space is where things that are not
+/// worth keeping belong, and the OS reclaims it if the bridge's own retention does not.
+pub fn default_log_root(name: &str) -> PathBuf {
+    scratch_root().join(name).join("logs")
+}
+
 /// Where a thread's working directory lives by default: under the scratch root, so the harness's
 /// sessions, downloads and half-finished reports disappear the way the OS already cleans temporary
 /// files, instead of accumulating in Application Support forever.

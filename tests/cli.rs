@@ -408,3 +408,100 @@ fn pruning_needs_the_days_and_then_a_yes() {
     assert_ne!(out.code, 0, "{}", out.stdout + &out.stderr);
     assert!(dir.is_dir(), "a rejected prune deleted a workspace");
 }
+
+// -- logs -----------------------------------------------------------------
+
+#[test]
+fn logs_read_across_a_roll_and_grep_reaches_back() {
+    let f = fixture(json!({}));
+    let dir = Path::new(&f.config.log_dir);
+    std::fs::create_dir_all(dir).expect("the log directory");
+    // A rolled copy from this morning, and the active file after it rolled.
+    let rolled = dir.join("bridge-2026-01-01T09-00-00.jsonl");
+    std::fs::write(
+        &rolled,
+        "{\"event\":\"old_one\"}\n{\"event\":\"the_answer\"}\n",
+    )
+    .expect("roll");
+    std::fs::write(
+        dir.join("bridge.jsonl"),
+        "{\"event\":\"new_one\"}\n{\"event\":\"heartbeat\"}\n",
+    )
+    .expect("active");
+
+    // The last three lines of the whole log, oldest first: two from the active file and one from
+    // the rolled copy, and not the line before those.
+    let out = bridge(&f.path, &["logs", "-n", "3"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert_eq!(
+        out.stdout.lines().collect::<Vec<_>>(),
+        vec![
+            "{\"event\":\"the_answer\"}",
+            "{\"event\":\"new_one\"}",
+            "{\"event\":\"heartbeat\"}"
+        ],
+        "{}",
+        out.stdout
+    );
+    let out = bridge(&f.path, &["logs", "-n", "4"]);
+    assert!(out.stdout.contains("old_one"), "{}", out.stdout);
+
+    // A grep the active file cannot satisfy keeps going backwards.
+    let out = bridge(&f.path, &["logs", "-n", "5", "--grep", "the_answer"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("the_answer"), "{}", out.stdout);
+
+    let out = bridge(&f.path, &["logs", "-n", "5", "--grep", "never-happened"]);
+    assert!(
+        out.stdout.contains("no log lines matching"),
+        "{}",
+        out.stdout
+    );
+}
+
+#[test]
+fn logs_says_where_the_file_would_be() {
+    let f = fixture(json!({}));
+    let out = bridge(&f.path, &["logs"]);
+    assert_eq!(out.code, 0, "{}", out.stderr);
+    assert!(out.stdout.contains("no log yet at"), "{}", out.stdout);
+    assert!(
+        out.stdout.contains("bridge.jsonl"),
+        "it should name the file it looked for: {}",
+        out.stdout
+    );
+}
+
+#[test]
+fn once_bounds_the_log_even_when_it_cannot_read_the_database() {
+    // The command that would tidy the log is the one that bails out when chat.db is missing, so the
+    // tidy-up happens before the database is opened at all. A bridge with no Full Disk Access is
+    // still writing a log, and usually writing a worried one.
+    // The default fixture points chat_database at a file that is never created, which is exactly the
+    // condition here: a daemon that cannot open the store.
+    let f = fixture(json!({"logging": {"max_mb": 1, "keep_days": 7, "keep_files": 2}}));
+    let dir = Path::new(&f.config.log_dir);
+    std::fs::create_dir_all(dir).expect("the log directory");
+    std::fs::write(dir.join("bridge.jsonl"), "x".repeat(3_000_000)).expect("an over-cap log");
+    let stale = dir.join("bridge-2026-01-01T00-00-00.jsonl");
+    std::fs::write(&stale, "stale\n").expect("a rolled copy");
+    std::fs::write(dir.join("notes.txt"), "not ours\n").expect("somebody else's file");
+
+    // There is no database at that path, so `once` fails; the log is bounded regardless.
+    let out = bridge(&f.path, &["once"]);
+    assert_ne!(out.code, 0, "no chat.db should be an error: {}", out.stdout);
+
+    let rolled = imessage_bridge::logging::files(&f.config.log_dir);
+    assert!(
+        !stale.exists(),
+        "a rolled copy from before the cap survived: {rolled:?}"
+    );
+    assert!(
+        rolled.len() >= 2,
+        "the 3 MB active file was not rolled: {rolled:?}"
+    );
+    assert!(
+        dir.join("notes.txt").exists(),
+        "the sweep deleted a file it did not create"
+    );
+}

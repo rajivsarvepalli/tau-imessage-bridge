@@ -448,8 +448,15 @@ pub struct Config {
 
     pub log_dir: String,
     pub state_dir: String,
+    /// Events below this are not written at all.
     pub log_level: String,
+    /// Roll `bridge.jsonl` once it passes this many bytes. 0 never rolls.
+    pub log_max_bytes: u64,
+    /// Delete rolled logs older than this. 0 keeps them until `log_keep_files` says otherwise.
     pub log_keep_days: i64,
+    /// Hard ceiling on rolled copies kept, whatever their age, so the cap is a number and not a
+    /// guess about how fast the bridge writes.
+    pub log_keep_files: usize,
 
     pub applescript_dir: String,
     pub reaction_binary: String,
@@ -568,13 +575,16 @@ impl Config {
             app_support_name(&raw)
         ));
         let logs = raw.obj("logging");
-        let default_log_dir = expand(&format!("{support}/logs"));
+        // Logs default to scratch space and are rolled and deleted; see `logging.rs`. State is the
+        // opposite — losing the watermarks re-sends old answers — so it keeps its own home under
+        // Application Support and is deliberately *not* derived from the log directory. Deriving it
+        // meant that moving the logs to a cheaper place would have moved the watermarks there too.
+        let default_log_dir = paths::default_log_root(&app_support_name(&raw))
+            .to_string_lossy()
+            .to_string();
         let log_dir = expand(&logs.str_or("dir", &default_log_dir));
-        let default_state_dir = Path::new(&log_dir)
-            .parent()
-            .map(|p| p.join("state"))
-            .unwrap_or_else(|| PathBuf::from(&log_dir));
-        let state_dir = expand(&logs.str_or("state_dir", &default_state_dir.to_string_lossy()));
+        let default_state_dir = format!("{support}/state");
+        let state_dir = expand(&logs.str_or("state_dir", &default_state_dir));
 
         let agent = raw.obj("agent");
         let task = raw.obj("task");
@@ -790,7 +800,23 @@ impl Config {
             log_dir,
             state_dir,
             log_level: logs.str_or("level", "info"),
-            log_keep_days: logs.i64_or("keep_days", 14),
+            // Read strictly, because `i64_or` would turn 0.5 into 0 and 0 means "never roll" — a
+            // config that says half a megabyte silently disabling the cap is the kind of surprise
+            // this whole module exists to avoid.
+            log_max_bytes: match logs.get("max_mb") {
+                None | Some(Value::Null) => 2 * 1024 * 1024,
+                Some(value) => {
+                    let mb = value.as_i64().filter(|n| *n == 0 || *n >= 1).ok_or_else(|| {
+                        Error::Config(
+                            "logging.max_mb must be 0 (never roll on size) or a whole number of                              megabytes of 1 or more"
+                            .to_string(),
+                        )
+                    })?;
+                    mb as u64 * 1024 * 1024
+                }
+            },
+            log_keep_days: logs.i64_or("keep_days", 7),
+            log_keep_files: logs.i64_or("keep_files", 2).clamp(0, 24) as usize,
 
             applescript_dir: expand(&helpers.str_or(
                 "applescript_dir",
@@ -867,6 +893,17 @@ impl Config {
         require(
             self.plan_max_chars >= 20,
             "ack.plan_max_chars must be at least 20 characters",
+        )?;
+        require(
+            crate::logging::LEVELS.contains(&self.log_level.as_str()),
+            &format!(
+                "logging.level must be one of {}",
+                crate::logging::LEVELS.join(", ")
+            ),
+        )?;
+        require(
+            self.log_keep_days >= 0,
+            "logging.keep_days cannot be negative; 0 keeps rolled logs until the file cap",
         )?;
         require(
             self.task_update_minutes == 0.0 || self.task_update_minutes >= 5.0,

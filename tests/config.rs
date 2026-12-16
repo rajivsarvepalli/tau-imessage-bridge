@@ -277,10 +277,11 @@ fn work_root_expands_tmpdir_when_written_by_hand() {
 }
 
 #[test]
-fn only_the_working_directory_moves_out_of_the_supported_location() {
-    // Losing a watermark would re-send an old message, so logs and state stay in Application Support
-    // forever. Only the throwaway working files move. The paths are read from the published example,
-    // because the test fixture pins every one of them.
+fn the_working_files_and_the_log_move_out_and_the_state_stays_behind() {
+    // Losing a watermark would re-send an old message, so *state* stays in Application Support
+    // forever. Working files and the log do not deserve to be kept anywhere, and both are now
+    // bounded as well as scratch. The paths are read from the published example, because the test
+    // fixture pins every one of them.
     let published =
         std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.json"))
             .expect("config.example.json");
@@ -290,8 +291,19 @@ fn only_the_working_directory_moves_out_of_the_supported_location() {
         Some("$TMPDIR/iMessageBridge/work"),
         "working files go where the OS reclaims them"
     );
-    // The database is Apple's, and the paths under `logging` are the bridge's memory. Neither is
-    // scratch.
+    assert_eq!(
+        parsed["logging"]["dir"].as_str(),
+        Some("$TMPDIR/iMessageBridge/logs"),
+        "a log is a debugging aid, not a record"
+    );
+    assert!(
+        parsed["logging"]["state_dir"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Application Support"),
+        "state must not be reclaimed: a lost watermark re-answers old threads"
+    );
+    // The database is Apple's, and it is certainly not a scratch file.
     assert!(
         !parsed["chat_database"]
             .as_str()
@@ -299,12 +311,10 @@ fn only_the_working_directory_moves_out_of_the_supported_location() {
             .contains("TMPDIR"),
         "the store is not a scratch file"
     );
-    for (key, value) in parsed["logging"].as_object().expect("a logging block") {
-        assert!(
-            !value.as_str().unwrap_or_default().contains("TMPDIR"),
-            "logging.{key} is not a scratch file"
-        );
-    }
+    // Small caps, so "it writes a log" cannot become "it filled the disk".
+    assert_eq!(parsed["logging"]["max_mb"], serde_json::json!(2));
+    assert_eq!(parsed["logging"]["keep_days"], serde_json::json!(7));
+    assert_eq!(parsed["logging"]["keep_files"], serde_json::json!(2));
 }
 
 #[test]
@@ -561,4 +571,33 @@ fn concurrency_is_between_one_and_four() {
         let f = fixture(json!({"task": {"concurrency": configured}}));
         assert_eq!(f.config.task_concurrency, expected, "{configured}");
     }
+}
+
+// -- log caps -------------------------------------------------------------
+
+#[test]
+fn the_log_knobs_are_checked_at_load() {
+    for (block, needle) in [
+        (json!({"level": "chatty"}), "logging.level"),
+        (json!({"max_mb": 0.5}), "logging.max_mb"),
+        (json!({"keep_days": -2}), "logging.keep_days"),
+    ] {
+        let dir = support::TempDir::new("log-knobs");
+        let path = dir.join("config.json");
+        let mut payload = support::payload(&dir, "/tmp/chat.db");
+        support::merge(&mut payload, json!({"logging": block}));
+        std::fs::write(&path, serde_json::to_string(&payload).unwrap()).unwrap();
+        let error = Config::load(Some(&path.to_string_lossy()))
+            .err()
+            .unwrap_or_else(|| panic!("{block:?} should be refused"));
+        assert!(error.to_string().contains(needle), "{block:?}: {error}");
+    }
+}
+
+#[test]
+fn a_level_of_debug_widens_and_zero_switches_rolling_off() {
+    let f = fixture(json!({"logging": {"level": "debug", "max_mb": 0, "keep_files": 6}}));
+    assert_eq!(f.config.log_level, "debug");
+    assert_eq!(f.config.log_max_bytes, 0, "0 means never roll on size");
+    assert_eq!(f.config.log_keep_files, 6);
 }

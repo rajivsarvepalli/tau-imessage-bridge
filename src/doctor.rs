@@ -59,7 +59,10 @@ impl Check {
             "FAIL"
         };
         let mut line = format!("[{mark}] {:<22} {}", self.name, self.detail);
-        if !self.passed() && !self.fix.is_empty() {
+        // The fix is printed for any check that is not simply fine, including a warning: advice
+        // attached to a warn-only check used to be unreachable, because `passed()` is true for
+        // every warning by design and the fix was gated on `!passed()`.
+        if !self.ok && !self.fix.is_empty() {
             line.push_str("\n        fix: ");
             line.push_str(&self.fix);
         }
@@ -195,7 +198,7 @@ pub fn check_work_root(config: &Config) -> Check {
             } else {
                 Check::warn(
                     "work root",
-                    true,
+                    false,
                     format!(
                         "{} is mode {mode}, so other accounts on this Mac can list it",
                         config.work_root
@@ -206,6 +209,42 @@ pub fn check_work_root(config: &Config) -> Check {
         }
         Err(exc) => Check::new("work root", false, format!("{}: {exc}", config.work_root))
             .with_fix("pick a writable agent.work_root"),
+    }
+}
+
+/// The log's own health: where it lives, how big it is, and the caps that keep it that way.
+pub fn check_logging(config: &Config) -> Check {
+    let used = crate::logging::disk_used(&config.log_dir);
+    let copies = crate::logging::files(&config.log_dir).len();
+    let rolls = if config.log_max_bytes == 0 {
+        "never rolls on size".to_string()
+    } else {
+        format!(
+            "rolls at {:.0} MB",
+            config.log_max_bytes as f64 / (1024.0 * 1024.0)
+        )
+    };
+    let kept = if config.log_keep_days > 0 {
+        format!("keeps {}d", config.log_keep_days)
+    } else {
+        "no age limit".to_string()
+    };
+    let detail = format!(
+        "{} — {} file(s), {:.1} MB, level {}; {rolls}, {kept}, at most {} rolled",
+        config.log_dir,
+        copies,
+        used as f64 / (1024.0 * 1024.0),
+        config.log_level,
+        config.log_keep_files,
+    );
+    // The default root is scratch space and the caps are small, so a log directory in the hundreds
+    // of megabytes means somebody pointed `logging.dir` at something permanent and forgot.
+    if used > 100 * 1024 * 1024 {
+        Check::warn("logs", false, detail).with_fix(
+            "logging.max_mb and logging.keep_days bound this; lower them or move logging.dir back              to the scratch default",
+        )
+    } else {
+        Check::new("logs", true, detail)
     }
 }
 
@@ -362,6 +401,7 @@ pub fn run(
         check_rules(config),
         check_binary(config, harness),
         check_work_root(config),
+        check_logging(config),
         check_ack(config),
         check_messages(),
         check_reactions(delivery),

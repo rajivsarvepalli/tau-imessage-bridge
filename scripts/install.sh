@@ -190,6 +190,13 @@ if (( ! DRY )); then
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- Every log line is mirrored to stderr unless this is 0, which turned launchd.err into a
+         second copy of bridge.jsonl — twice the bytes, and the one file that would hold a crash
+         trace was full of heartbeats. -->
+    <key>IBRIDGE_LOG_STDERR</key><string>0</string>
+  </dict>
   <key>StandardOutPath</key><string>$LOGS/launchd.out</string>
   <key>StandardErrorPath</key><string>$LOGS/launchd.err</string>
 </dict>

@@ -230,6 +230,9 @@ pub fn run(cli: Cli) -> i32 {
         }
     };
     crate::config::apply_env_file(&config.env_file());
+    // Set before anything logs, so `logging.level` is honoured by the command that reads the log
+    // too — otherwise `bridge logs` at level=error would still print what it wrote yesterday.
+    logging::set_level(logging::Level::parse(&config.log_level));
     // The bundle's launcher passes no subcommand at all, and what it wants is the daemon.
     let command = cli.command.unwrap_or(Command::Run(TurnFlags::default()));
     let harness: Box<dyn Harness> = Box::new(Subprocess);
@@ -327,6 +330,7 @@ fn dispatch(config: Config, command: Command, harness: &dyn Harness) -> Result<i
 // -- polling --------------------------------------------------------------
 
 fn cmd_run(config: Config, flags: TurnFlags) -> Result<i32, Error> {
+    logging::tidy(&config);
     let _lock = lock(&config, false)?;
     let mut bridge = bridge(&config, &flags, false);
     if let Err(exc) = bridge.open() {
@@ -344,6 +348,7 @@ fn cmd_run(config: Config, flags: TurnFlags) -> Result<i32, Error> {
 }
 
 fn cmd_once(config: Config, flags: TurnFlags) -> Result<i32, Error> {
+    logging::tidy(&config);
     let _lock = lock(&config, false)?;
     let mut bridge = bridge(&config, &flags, false);
     bridge.open()?;
@@ -362,6 +367,7 @@ fn cmd_once(config: Config, flags: TurnFlags) -> Result<i32, Error> {
 }
 
 fn cmd_dry_run(config: Config, flags: TurnFlags, replay: i64) -> Result<i32, Error> {
+    logging::tidy(&config);
     let mut rehearsal_state = state::State::open(&state_path(&config, true), true);
     if replay > 0 {
         let store = ChatStore::open(&config.db_path)?;
@@ -648,25 +654,26 @@ fn cmd_status(config: Config, as_json: bool) -> Result<i32, Error> {
 }
 
 fn cmd_logs(config: Config, lines: usize, grep: String) -> Result<i32, Error> {
-    let path = Path::new(&config.log_dir).join("bridge.jsonl");
-    if !path.exists() {
-        println!("(no log yet at {})", path.display());
+    // Rolled copies are read too, newest first and only as far back as `--lines` needs: asking for
+    // 25 lines must not read a week of history, and asking for 25 that match a grep must not stop at
+    // the current file when the answer was logged an hour before a roll.
+    let rows = logging::recent(&config.log_dir, lines, &grep);
+    if rows.is_empty() {
+        let active = Path::new(&config.log_dir).join(logging::ACTIVE_LOG);
+        if !active.exists() {
+            println!("(no log yet at {})", active.display());
+        } else if grep.is_empty() {
+            println!("(no log lines in {})", config.log_dir);
+        } else {
+            println!(
+                "(no log lines matching {:?} in {} or its rolled copies)",
+                grep, config.log_dir
+            );
+        }
         return Ok(0);
     }
-    let mut rows = logging::tail(&path.to_string_lossy(), (lines * 8).max(200));
-    if !grep.is_empty() {
-        rows.retain(|line| line.contains(&grep));
-    }
-    let skipped = rows.len().saturating_sub(lines);
-    for line in &rows[skipped..] {
+    for line in rows {
         println!("{line}");
-    }
-    if rows.is_empty() {
-        println!(
-            "(no log lines matching {:?} in the last {})",
-            grep,
-            (lines * 8).max(200)
-        );
     }
     Ok(0)
 }

@@ -90,10 +90,12 @@
   },
 
   "logging": {
-    "dir": "~/Library/Application Support/iMessageBridge/logs",
+    "dir": "$TMPDIR/iMessageBridge/logs",
     "state_dir": "~/Library/Application Support/iMessageBridge/state",
     "level": "info",
-    "keep_days": 14
+    "max_mb": 2,
+    "keep_days": 7,
+    "keep_files": 2
   },
 
   "helpers": {

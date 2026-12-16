@@ -21,7 +21,7 @@ use crate::agent::{self, AgentResult, Harness, Turn};
 use crate::config::{Config, Contact};
 use crate::db::{self, ChatStore, Msg};
 use crate::exec::Cancel;
-use crate::logging::{clip, log};
+use crate::logging::{self, clip, log};
 use crate::media;
 use crate::paths::now;
 use crate::probe::{self, ProbeSpec};
@@ -606,6 +606,10 @@ impl Bridge {
     }
 
     /// Prove the loop is alive. Without this, a quiet log and a stuck daemon look the same.
+    ///
+    /// The log keeps itself up on the same beat — see `maintain_logs`, called at the top of every
+    /// tick. A daemon that runs for a year has to tidy its own handwriting, because nothing else
+    /// will and nobody runs a cleanup command for a background job.
     pub fn heartbeat(&mut self, at: f64) {
         let interval = self.config.heartbeat_minutes * 60.0;
         if at - self.last_heartbeat < interval {
@@ -718,6 +722,11 @@ impl Bridge {
         once: bool,
     ) -> Result<usize, db::DatabaseUnavailable> {
         let at = now();
+        // Log housekeeping before anything that could bail out: a bridge with no Full Disk Access
+        // still writes its log, and "the db is unreadable" is exactly when a bounded log matters.
+        // Cheap, and it is what keeps a bridge that runs for a year from filling the disk with its
+        // own handwriting.
+        logging::tidy(&self.config);
         // Diagnostics run even while disarmed: that is the state you install into.
         self.maybe_probe();
         self.maybe_rewind();

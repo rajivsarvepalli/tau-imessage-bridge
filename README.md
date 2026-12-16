@@ -156,7 +156,11 @@ Sections, with defaults:
 | `limits.max_replies_per_hour` | `40` | per thread |
 | `limits.takeover_pause_minutes` | `20` | how long a hand-written reply silences the thread |
 | `limits.pause_operator_thread` | `false` | your own outbound text usually means another device, not a handoff |
-| `logging.dir`, `logging.state_dir`, `logging.level`, `logging.keep_days` | under Application Support | state is one JSON file; logs are JSONL |
+| `logging.dir` | `$TMPDIR/iMessageBridge/logs` | JSONL, rolled and pruned by the daemon itself; scratch by default because a log is not a record |
+| `logging.state_dir` | `~/Library/Application Support/iMessageBridge/state` | one JSON file: watermarks, pauses, retry queue. Never reclaimed — losing it re-sends old answers |
+| `logging.level` | `info` | `error`, `warn`, `info`, `debug`; filtered where the line is written |
+| `logging.max_mb` | `2` | roll `bridge.jsonl` aside once it passes this. `0` never rolls |
+| `logging.keep_days`, `logging.keep_files` | `7`, `2` | delete rolled copies older than 7 days, and never keep more than 2 — so the log is a few MB, not gigabytes |
 | `helpers.applescript_dir`, `helpers.reaction_binary`, `helpers.osascript`, `helpers.app_bundle` | beside the install | what to run for sends and reactions |
 | `heartbeat_minutes` | `15` | a quiet log and a stuck daemon must not look the same |
 
@@ -248,13 +252,30 @@ offered never says "text STOP": it does not promise what the config switched off
 
 ## Where things live
 
-Logs and state — the watermarks that decide what counts as new, the pause flag — stay under
-`~/Library/Application Support/iMessageBridge` forever, because losing one would re-send an old
-message. Everything else does not deserve to be kept: each thread's working directory, where the
-harness writes the files it produces, defaults to `$TMPDIR/iMessageBridge/work` (or `/tmp` when
-`TMPDIR` is unset). macOS treats that per-user directory as scratch and reclaims it; `/tmp` is wiped on
-reboot. A build tree or a downloaded PDF is exactly the kind of thing that should not sit in a support
-directory for a year.
+Two kinds of thing, and the difference is what happens if they are lost. **State** — the watermarks
+that decide what counts as new, the pause flag, the retry queue — stays under
+`~/Library/Application Support/iMessageBridge/state` forever, because a reclaimed watermark means the
+bridge re-answers last month's messages. Everything else does not deserve to be kept: each thread's
+working directory defaults to `$TMPDIR/iMessageBridge/work` and the log to
+`$TMPDIR/iMessageBridge/logs` (or `/tmp` when `TMPDIR` is unset). macOS treats that per-user directory
+as scratch and reclaims it; `/tmp` is wiped on reboot. A build tree, a downloaded PDF and fifteen
+megabytes of heartbeats are exactly the things that should not sit in a support directory for a year.
+
+### The log bounds itself
+
+`logging.level`, `logging.max_mb`, `logging.keep_days` and `logging.keep_files` are all consulted
+now, and the daemon applies them on its own heartbeat: the active file is rolled to
+`bridge-<stamp>.jsonl` past `max_mb`, and rolled copies older than `keep_days` — or beyond the newest
+`keep_files` — are deleted. Worst case is therefore `(keep_files + 1) × max_mb`, about 6 MB by
+default, in a directory the OS reclaims anyway. `log_maintained` is logged when it does anything, so
+the tidy-up is visible rather than assumed.
+
+The knobs were decoration before: `keep_days` was parsed and never used, `level` was parsed and never
+consulted, and the LaunchAgent plist set no `IBRIDGE_LOG_STDERR`, so every line was written twice —
+once to `bridge.jsonl` and once to a `launchd.err` that grew to the same size and was the wrong place
+to look for a crash trace. `bridge logs` reads across rolled copies now, newest-first and no further
+back than you asked, so `bridge logs -n 25 --grep verbose_reply` still finds the line from before the
+last roll.
 
 Override `agent.work_root` with any path — `~`, `$VAR` and `${VAR}` expand — if you want the files kept.
 The root and every thread directory under it are created `0700`: they hold a transcript of somebody's
